@@ -3,7 +3,7 @@ from PySide6.QtWidgets import (
     QPushButton, QRadioButton, QButtonGroup, QFrame
 )
 from PySide6.QtCore import Qt
-from core.subtitle_generation.range_validation import RangeValidationResult, RangeErrorCode, ConflictStrategy
+from core.asr.range_validation import RangeValidationResult, RangeErrorCode, ConflictStrategy
 
 class PreviewRangeDialog(QDialog):
     def __init__(self, start_text: str, end_text: str, result: RangeValidationResult, parent=None):

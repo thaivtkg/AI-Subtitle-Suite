@@ -21,18 +21,18 @@ QQuickWindow.setDefaultAlphaBuffer(True)
 
 from core.app_context import build_startup_context
 from core.project.source_fingerprint import generate_source_info
-from core.recovery.atomic_snapshot_store import AtomicSnapshotStore
-from core.recovery.recovery_manager import RecoveryManager
-from core.recovery.recovery_models import RecoveryContext
-from core.recovery.recovery_validator import RecoveryValidator
-from core.recovery.revision_tracker import RevisionTracker
+from core.project.atomic_snapshot_store import AtomicSnapshotStore
+from core.project.recovery_manager import RecoveryManager
+from core.project.recovery_models import RecoveryContext
+from core.project.recovery_validator import RecoveryValidator
+from core.project.revision_tracker import RevisionTracker
 from core.runtime.runtime_paths import RuntimePaths
 from core.runtime.single_instance_guard import (
     IpcAction,
     IpcRequest,
     SingleInstanceGuard,
 )
-from core.subtitle_editing.global_undo_manager import GlobalUndoManager
+from core.subtitle.global_undo_manager import GlobalUndoManager
 
 # Import MainWindow từ thư mục ui
 Gui = None

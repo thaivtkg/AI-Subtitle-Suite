@@ -210,7 +210,7 @@ class DashboardPage(QWidget):
         self.refresh_recent_projects()
 
     def _run_auto_test(self, log_to_activity: bool = True):
-        from core.services.hardware_checker import HardwareChecker
+        from core.project.hardware_checker import HardwareChecker
         profile = HardwareChecker.detect()
         self._update_hw_profile_ui(profile)
         if log_to_activity:
@@ -221,7 +221,7 @@ class DashboardPage(QWidget):
 
     def _open_manual_test(self):
         from ui.dialogs.hardware_check_dialog import HardwareCheckDialog
-        from core.services.hardware_checker import HardwareChecker
+        from core.project.hardware_checker import HardwareChecker
         profile = HardwareChecker.detect()
         dialog = HardwareCheckDialog(self, profile=profile)
         dialog.apply_recommended.connect(self.apply_recommended_config)
@@ -275,7 +275,7 @@ class DashboardPage(QWidget):
 
     def refresh_recent_projects(self):
         """Vẽ lại danh sách dự án gần đây."""
-        from core.utils.recent_projects import get_recent_projects
+        from core.runtime.recent_projects import get_recent_projects
 
         while self.recent_list_layout.count():
             item = self.recent_list_layout.takeAt(0)

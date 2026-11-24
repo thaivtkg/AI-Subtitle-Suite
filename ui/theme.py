@@ -1,12 +1,12 @@
-from ui.core.design_tokens import ColorToken as C
-from ui.core.liquid_theme_engine import LiquidThemeEngine
+from ui.widgets.design_tokens import ColorToken as C
+from ui.widgets.liquid_theme_engine import LiquidThemeEngine
 
 
 class Theme:
     """Backward-compatible color aliases.
 
-    Values live in ui.core.design_tokens (single source of truth).
-    Stylesheets are compiled by ui.core.liquid_theme_engine.LiquidThemeEngine.
+    Values live in ui.widgets.design_tokens (single source of truth).
+    Stylesheets are compiled by ui.widgets.liquid_theme_engine.LiquidThemeEngine.
     """
 
     BG_APP = C.BG_APP

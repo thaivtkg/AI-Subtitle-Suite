@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QComboBox, QLabel, QListWidget, QPushButton, QVBoxLayout, QWidget
 
-from core.subtitle_quality import QualitySeverity, SubtitleQualityAnalyzer
+from core.subtitle import QualitySeverity, SubtitleQualityAnalyzer
 from ui.theme import Theme
 
 

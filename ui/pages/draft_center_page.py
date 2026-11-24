@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ui.components.empty_state import EmptyStateWidget
+from ui.widgets.empty_state import EmptyStateWidget
 from ui.theme import Theme
 from ui.toast import Toast
 

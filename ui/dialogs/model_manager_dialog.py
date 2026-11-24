@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog, QMessageBox, QInputDialog
 )
 from PySide6.QtCore import Qt, QThread, Signal
-from core.services.model_manager import ModelManager, ModelStorageError
+from core.project.model_manager import ModelManager, ModelStorageError
 from ui.theme import Theme
 
 # Worker chạy ẩn để không làm đơ giao diện khi tải

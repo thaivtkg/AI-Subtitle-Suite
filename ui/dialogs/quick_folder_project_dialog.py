@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QFrame,
 )
 
-from core.services.project_service import ProjectService
+from core.project.project_service import ProjectService
 
 
 class QuickFolderProjectDialog(QDialog):

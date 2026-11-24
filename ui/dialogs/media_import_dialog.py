@@ -17,9 +17,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.media_import.media_import_errors import MediaImportError, MediaImportErrorCode
-from core.media_import.media_import_models import MediaImportProgress, MediaImportResult, MediaImportStage
-from workers.media_import_worker import MediaImportWorker
+from core.media.media_import_errors import MediaImportError, MediaImportErrorCode
+from core.media.media_import_models import MediaImportProgress, MediaImportResult, MediaImportStage
+from core.media.media_import_worker import MediaImportWorker
 from ui.theme import Theme
 from core.runtime.runtime_paths import RuntimePaths
 

@@ -64,10 +64,10 @@ hiddenimports = [
     'unittest.mock',
     # Modules nội bộ của dự án
     'core',
-    'core.subtitle_generation',
-    'player',
+    'core.asr',
+    'ui.player',
     'ui',
-    'workers',
+    'core.asr',
 ]
 hiddenimports += collect_submodules('faster_whisper')
 hiddenimports += collect_submodules('ctranslate2')

@@ -1,4 +1,4 @@
-from core.export.subtitle_parser import parse_srt_content
+from core.subtitle.subtitle_parser import parse_srt_content
 
 
 class SrtParser:

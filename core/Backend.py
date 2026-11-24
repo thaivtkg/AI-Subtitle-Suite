@@ -44,7 +44,7 @@ def get_whisper_model(model_size, compute_type):
     import torch  
     from faster_whisper import WhisperModel  
     from core.runtime.runtime_paths import RuntimePaths
-    from core.services.model_manager import ModelManager # <--- THÊM DÒNG NÀY
+    from core.project.model_manager import ModelManager # <--- THÊM DÒNG NÀY
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cpu" and "float16" in compute_type:
@@ -183,7 +183,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 def _build_positioned_ass(srt_path, width, height, placement_state, font_size, font_name):
     font_name = str(font_name).replace(',', ' ')
     from core import subtitle_ass
-    from core.export.subtitle_parser import parse_srt_content
+    from core.subtitle.subtitle_parser import parse_srt_content
 
     with open(srt_path, "r", encoding="utf-8", errors="ignore") as handle:
         segments = parse_srt_content(handle.read())

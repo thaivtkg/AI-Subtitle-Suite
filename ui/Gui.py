@@ -54,42 +54,42 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.artifacts.artifact_store import ArtifactStore
+from core.project.artifact_store import ArtifactStore
 from core.app_context import StartupContext
 from core.debug_logging import DebugConfig, debug_log
-from core.media_import.media_import_service import MediaImportService
+from core.media.media_import_service import MediaImportService
 from core.project.source_fingerprint import generate_source_info
 from core.queue_manager import QueueManager
-from core.recovery.atomic_snapshot_store import AtomicSnapshotStore
-from core.recovery.autosave_coordinator import AutosaveCoordinator
-from core.recovery.canonical_save_coordinator import CanonicalSaveCoordinator
-from core.recovery.recovery_manager import RecoveryManager
-from core.recovery.recovery_models import RecoveryContext, RecoveryWorkingState
-from core.recovery.recovery_validator import RecoveryValidator
-from core.recovery.revision_tracker import RevisionTracker
+from core.project.atomic_snapshot_store import AtomicSnapshotStore
+from core.project.autosave_coordinator import AutosaveCoordinator
+from core.project.canonical_save_coordinator import CanonicalSaveCoordinator
+from core.project.recovery_manager import RecoveryManager
+from core.project.recovery_models import RecoveryContext, RecoveryWorkingState
+from core.project.recovery_validator import RecoveryValidator
+from core.project.revision_tracker import RevisionTracker
 from core.runtime.runtime_paths import RuntimePaths
 from core.runtime.single_instance_guard import IpcAction, IpcRequest
-from core.services.project_service import ProjectService
-from core.services.workspace_service import WorkspaceService
-from core.subtitle_editing.global_undo_manager import GlobalUndoManager
-from ui.core.icons import get_icon
-from core.subtitle_editing.selection_controller import SubtitleSelectionController
+from core.project.project_service import ProjectService
+from core.project.workspace_service import WorkspaceService
+from core.subtitle.global_undo_manager import GlobalUndoManager
+from ui.widgets.icons import get_icon
+from core.subtitle.selection_controller import SubtitleSelectionController
 from core.subtitle_placement import SubtitlePlacementState
-from core.subtitle_generation.subtitle_generation_request import (
+from core.asr.subtitle_generation_request import (
     SubtitleGenerationRequest,
 )
-from core.timing.timing_batch_service import TimingBatchService
-from core.help.help_center_controller import HelpCenterController
-from core.tutorial.catalog import TourCatalog
-from core.tutorial.environment import TourEnvironment
-from core.tutorial.progress_store import TourProgressStore
-from core.tutorial.tour_engine import TourEngine
+from core.asr.timing_batch_service import TimingBatchService
+from core.guidance.help_center_controller import HelpCenterController
+from core.guidance.catalog import TourCatalog
+from core.guidance.environment import TourEnvironment
+from core.guidance.progress_store import TourProgressStore
+from core.guidance.tour_engine import TourEngine
 from core.video_metadata import MetadataWorker
-from player.video_player import VideoPlayerWidget
-from player.pip_player import PiPPlayerWindow, PiPWorkspacePlaceholderWidget
-from ui.animations.animation_types import SubtitleAppearMode, SubtitleDisappearMode
-from ui.animations.subtitle_animation_controller import SubtitleTextEffect
-from ui.components.animated_stack import AnimatedStack
+from ui.player.video_player import VideoPlayerWidget
+from ui.player.pip_player import PiPPlayerWindow, PiPWorkspacePlaceholderWidget
+from ui.widgets.animation_types import SubtitleAppearMode, SubtitleDisappearMode
+from ui.widgets.subtitle_animation_controller import SubtitleTextEffect
+from ui.widgets.animated_stack import AnimatedStack
 from ui.dialogs.media_import_dialog import MediaImportDialog
 from ui.dialogs.new_project_dialog import NewProjectDialog
 from ui.dialogs.recovery_center_dialog import RecoveryCenterDialog
@@ -98,26 +98,26 @@ from ui.activity_log import ActivityLogView
 from ui.pages.draft_center_page import DraftCenterPage
 from ui.pages.export_center_page import ExportCenterPage
 from ui.pages.help_center_page import HelpCenterPage
-from ui.help.first_run_banner import FirstRunBanner
-from ui.help.first_run_controller import FirstRunController
-from ui.help.shortcut_provider import RuntimeShortcutProvider
-from ui.tutorial.anchor_registry import AnchorRegistry
-from ui.tutorial.dialog_observer import DialogLifecycleObserver
-from ui.tutorial.interaction_observer import InteractionObserverAdapter
-from ui.tutorial.navigation_adapter import MainWindowRouter, NavigationAdapter
-from ui.tutorial.spotlight_layer import SpotlightLayerAdapter
+from ui.guidance.first_run_banner import FirstRunBanner
+from ui.guidance.first_run_controller import FirstRunController
+from ui.guidance.shortcut_provider import RuntimeShortcutProvider
+from ui.guidance.anchor_registry import AnchorRegistry
+from ui.guidance.dialog_observer import DialogLifecycleObserver
+from ui.guidance.interaction_observer import InteractionObserverAdapter
+from ui.guidance.navigation_adapter import MainWindowRouter, NavigationAdapter
+from ui.guidance.spotlight_layer import SpotlightLayerAdapter
 from ui.pages.settings_page import SettingsCenterPage
 from ui.project_status import format_project_status
 from ui.queue_widget import QueueWidget
 from ui.SubEditor import SubtitleEditorWidget
 from ui.subtitle_generation_panel import SubtitleGenerationPanel
 from ui.subtitle_inspector_panel import SubtitleInspectorPanel
-from core.subtitle_editing.hydration import hydrate_original_text
+from core.subtitle.hydration import hydrate_original_text
 
 from ui.theme import Theme
 from ui.toast import Toast
-from core.utils.settings_utils import load_settings, save_settings
-from workers.TaskQueue import HardsubWorker
+from core.runtime.settings_utils import load_settings, save_settings
+from core.media.TaskQueue import HardsubWorker
 
 
 class StreamRedirector(QObject):
@@ -198,7 +198,7 @@ class DrawerSurface(QWidget):
         
         # Draw background using Liquid physics SharedBackdropCache if possible
         try:
-            from ui.core.liquid_materials import SharedBackdropCache
+            from ui.widgets.liquid_materials import SharedBackdropCache
             cache = SharedBackdropCache.get_instance()
             if cache and cache.is_ready():
                 bg_img = cache.crop_for(self, rect)
@@ -324,8 +324,8 @@ class MainWindow(QMainWindow):
         self._pending_translation_indices: list[int] = []
 
         # --- [SPRINT 9] ROBUST SUBTITLE GENERATION ---
-        from core.subtitle_generation.faster_whisper_service import FasterWhisperService
-        from core.subtitle_generation.generation_service import (
+        from core.asr.faster_whisper_service import FasterWhisperService
+        from core.asr.generation_service import (
             SubtitleGenerationService,
         )
         self.subtitle_whisper_service = FasterWhisperService()
@@ -979,7 +979,7 @@ class MainWindow(QMainWindow):
         from core.timeline.timeline_controller import TimelineController
         from core.timeline.timeline_data_provider import TimelineDataProvider
         from core.timeline.timeline_integration import TimelineVideoSync
-        from ui.timeline.timeline_widget import TimelineWidget
+        from ui.player.timeline_widget import TimelineWidget
 
         self.timeline_widget = TimelineWidget()
         self.timeline_widget.container.track.live_edit_updated.connect(self._on_timeline_live_edit_video_scrub)
@@ -1605,7 +1605,7 @@ class MainWindow(QMainWindow):
         self.inspector_panel.emit_current_style()
 
         # FR-03: Khởi tạo Global Spotlight Overlay toàn cục 60 FPS
-        from ui.core.liquid_theme_engine import GlobalSpotlightOverlay
+        from ui.widgets.liquid_theme_engine import GlobalSpotlightOverlay
         self.spotlight_overlay = GlobalSpotlightOverlay(self)
         self.spotlight_overlay.setGeometry(self.rect())
         self.spotlight_overlay.show()
@@ -1751,7 +1751,7 @@ class MainWindow(QMainWindow):
             self.timeline_data_provider.load_runtime_data(self.sub_editor.all_segments, duration_ms)
 
             # FR-04: Tạo vad_data cho Heatmap 3 phân tầng
-            from core.waveform.waveform_service import WaveformService
+            from core.timeline.waveform_service import WaveformService
             import numpy as np
             segs = self.timeline_data_provider.get_all_segments()
             vad_data = None
@@ -1846,7 +1846,7 @@ class MainWindow(QMainWindow):
             self._update_timeline_batch_scan_button()
             return
 
-        from core.subtitle_editing.selection_controller import SelectionSource
+        from core.subtitle.selection_controller import SelectionSource
         if source in (SelectionSource.PLAYBACK, SelectionSource.TIMELINE):
             return
 
@@ -1902,7 +1902,7 @@ class MainWindow(QMainWindow):
         configured_model = (settings or {}).get("model_size", "large-v3") or "large-v3"
         rescan_model = "large-v3"
         try:
-            from core.services.model_manager import ModelManager
+            from core.project.model_manager import ModelManager
             if spec_model and ModelManager.is_installed(spec_model):
                 rescan_model = spec_model
             elif not ModelManager.is_installed("large-v3") and ModelManager.is_installed(configured_model):
@@ -1914,7 +1914,7 @@ class MainWindow(QMainWindow):
             rescan_compute = "int8"
         else:
             try:
-                from core.subtitle_generation.faster_whisper_service import should_downgrade_to_int8_float16
+                from core.asr.faster_whisper_service import should_downgrade_to_int8_float16
                 downgrade, _ = should_downgrade_to_int8_float16(0.65)
                 rescan_compute = "int8_float16" if downgrade else "float16"
             except Exception:
@@ -1972,7 +1972,7 @@ class MainWindow(QMainWindow):
         scan_lang = settings.get("language", None)
         if not scan_lang or scan_lang == "Auto Detect":
             scan_lang = None
-        from core.subtitle_generation.language_utils import normalize_to_iso_code
+        from core.asr.language_utils import normalize_to_iso_code
         iso_lang = normalize_to_iso_code(scan_lang)
         return iso_lang, ""
 
@@ -2012,7 +2012,7 @@ class MainWindow(QMainWindow):
         prompt_ctx = ""
         hotwords = ""
         ref_story_summary = ""
-        from core.subtitle_generation.subtitle_generation_request import SubtitleGenerationRequest
+        from core.asr.subtitle_generation_request import SubtitleGenerationRequest
         return SubtitleGenerationRequest(
             request_id=request_id,
             audio_boost=audio_boost,
@@ -2065,7 +2065,7 @@ class MainWindow(QMainWindow):
             force_no_vad=force_no_vad,
         )
 
-        from workers.SegmentScanWorker import SegmentScanWorker, resolve_tier3_context
+        from core.asr.SegmentScanWorker import SegmentScanWorker, resolve_tier3_context
         ctx_window, ctx_prompt = resolve_tier3_context(
             getattr(self.sub_editor, "all_segments", None),
             str(segment_id),
@@ -2185,7 +2185,7 @@ class MainWindow(QMainWindow):
             return
 
         from ui.SubEditor import ms_to_time_str
-        from core.subtitle_editing.commands.edit_timing_command import EditTimingCommand
+        from core.subtitle.edit_timing_command import EditTimingCommand
 
         old_start = target_seg["start"]
         old_end = target_seg["end"]
@@ -2234,7 +2234,7 @@ class MainWindow(QMainWindow):
                     abs_idx = i
                     break
             if abs_idx >= 0:
-                from core.subtitle_editing.commands.edit_text_command import EditTextCommand
+                from core.subtitle.edit_text_command import EditTextCommand
                 old_text = self.sub_editor.all_segments[abs_idx].get("text", "")
                 if self.undo_manager:
                     self.undo_manager.push(
@@ -2520,8 +2520,8 @@ class MainWindow(QMainWindow):
         from ui.toast import Toast
         import os
         from ui.SubEditor import time_str_to_ms
-        from core.subtitle_generation.subtitle_generation_request import SubtitleGenerationRequest
-        from workers.SegmentScanWorker import BatchSegmentScanWorker, resolve_tier3_context
+        from core.asr.subtitle_generation_request import SubtitleGenerationRequest
+        from core.asr.SegmentScanWorker import BatchSegmentScanWorker, resolve_tier3_context
 
         if not selected_indices:
             return
@@ -2674,13 +2674,13 @@ class MainWindow(QMainWindow):
         if not segs:
             self.sub_editor.current_index = -1
             if getattr(self, "selection_controller", None) is not None:
-                from core.subtitle_editing.selection_controller import SelectionSource
+                from core.subtitle.selection_controller import SelectionSource
                 self.selection_controller.clear_selection(SelectionSource.PROGRAMMATIC)
             self.sub_editor.update_empty_state()
         elif self.sub_editor.current_index >= len(segs):
             valid_idx = len(segs) - 1
             if getattr(self, "selection_controller", None) is not None:
-                from core.subtitle_editing.selection_controller import SelectionSource
+                from core.subtitle.selection_controller import SelectionSource
                 self.selection_controller.select(
                     valid_idx, segs[valid_idx].get("id"), SelectionSource.PROGRAMMATIC
                 )
@@ -3018,7 +3018,7 @@ class MainWindow(QMainWindow):
 
     def _on_export_segment_audio_requested(self):
         from PySide6.QtWidgets import QFileDialog, QInputDialog, QProgressDialog
-        from core.audio.segment_audio_exporter import (
+        from core.media.segment_audio_exporter import (
             AudioExportItem,
             DEFAULT_EDGE_FADE_MS,
             DEFAULT_MERGE_GAP_MS,
@@ -3593,7 +3593,7 @@ class MainWindow(QMainWindow):
             self.workspace_service.capture_workspace()
             try:
                 from dataclasses import asdict
-                from core.utils.file_utils import atomic_save_json
+                from core.runtime.file_utils import atomic_save_json
                 proj_dir = getattr(self.project_service, 'project_dir', None)
                 if proj_dir and os.path.exists(proj_dir):
                     ws_file = os.path.join(proj_dir, "workspace.json")
@@ -4297,7 +4297,7 @@ class MainWindow(QMainWindow):
         """Extract audio waveform peaks in a daemon thread and dispatch to main thread."""
         if hasattr(self, "page_export") and hasattr(self.page_export, "load_preview_video") and os.path.isfile(vid_path):
             self.page_export.load_preview_video(vid_path)
-        from core.waveform.waveform_service import WaveformService
+        from core.timeline.waveform_service import WaveformService
         lookup_ref = item_ref or vid_path
 
         def _load_waveform():
@@ -4531,7 +4531,7 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def _on_manual_hardsub_success(self, msg, path):
-        from core.artifacts.artifact_types import ArtifactType
+        from core.project.artifact_types import ArtifactType
         self._register_artifact(path, ArtifactType.HARDSUB, {"mode": "manual_hardsub"})
         if getattr(self, 'project_service', None) and self.project_service.current_project:
             self.project_service.current_project.state.export_status = "READY"
@@ -4644,7 +4644,7 @@ class MainWindow(QMainWindow):
         # Metadata is asynchronous; obtain a reliable fallback before the
         # planner creates time batches.
         try:
-            from workers.TaskQueue import get_video_duration
+            from core.media.TaskQueue import get_video_duration
 
             duration_sec = get_video_duration(video_path)
             if duration_sec > 0:
@@ -5148,7 +5148,7 @@ class MainWindow(QMainWindow):
 
     def _load_context_subtitles(self, subtitle_path):
         """Hydrate known canonical artifacts; parse only genuine SRT inputs."""
-        from core.artifacts.artifact_types import ArtifactType
+        from core.project.artifact_types import ArtifactType
 
         project = self.project_service.current_project
         artifact = None
@@ -5180,8 +5180,8 @@ class MainWindow(QMainWindow):
             # [HYDRATION]
             if shadow and os.path.exists(shadow):
                 try:
-                    from core.export.subtitle_parser import parse_srt_content
-                    from core.subtitle_editing.hydration import hydrate_original_text
+                    from core.subtitle.subtitle_parser import parse_srt_content
+                    from core.subtitle.hydration import hydrate_original_text
                     with open(shadow, "r", encoding="utf-8") as hf:
                         shadow_segs = parse_srt_content(hf.read())
                         hydrate_original_text(data["segments"], shadow_segs)
@@ -5209,8 +5209,8 @@ class MainWindow(QMainWindow):
                         if candidate:
                             shadow = candidate.path.replace(".sub.json", "_shadow.srt")
                             if os.path.exists(shadow):
-                                from core.export.subtitle_parser import parse_srt_content
-                                from core.subtitle_editing.hydration import hydrate_original_text
+                                from core.subtitle.subtitle_parser import parse_srt_content
+                                from core.subtitle.hydration import hydrate_original_text
                                 with open(shadow, "r", encoding="utf-8") as hf:
                                     shadow_segs = parse_srt_content(hf.read())
                                     hydrate_original_text(self.sub_editor.all_segments, shadow_segs)
@@ -5306,7 +5306,7 @@ class MainWindow(QMainWindow):
         return False
 
     def on_hardsub_finished(self, msg, out_video_path):
-        from core.artifacts.artifact_types import ArtifactType
+        from core.project.artifact_types import ArtifactType
         self._register_artifact(out_video_path, ArtifactType.HARDSUB, {"mode": "auto_queue_hardsub"})
         if getattr(self, 'project_service', None) and self.project_service.current_project:
             self.project_service.current_project.state.export_status = "READY"
@@ -5745,7 +5745,7 @@ class MainWindow(QMainWindow):
         exported = []
 
         try:
-            from core.artifacts.artifact_types import ArtifactType
+            from core.project.artifact_types import ArtifactType
             from core.subtitle_exporter import SubtitleExportService
             exporter = SubtitleExportService()
         except ImportError:
@@ -5804,7 +5804,7 @@ class MainWindow(QMainWindow):
             Toast.show_error(self, "Không tìm thấy câu nào trong dải đã chọn.")
             return
         end_num = start_idx + len(target_segments)
-        from core.utils.translation_detector import is_vietnamese_translated
+        from core.runtime.translation_detector import is_vietnamese_translated
         translated_indices = [
             start_num + i for i, s in enumerate(target_segments)
             if is_vietnamese_translated(s)
@@ -5848,7 +5848,7 @@ class MainWindow(QMainWindow):
                 text = ""
             srt_lines.append(f"{i}\n{s_time} --> {e_time}\n{text}\n")
         try:
-            from core.utils.file_utils import atomic_save_text
+            from core.runtime.file_utils import atomic_save_text
             atomic_save_text(save_path, "\n".join(srt_lines).strip() + "\n")
             Toast.show_success(self, f"Đã xuất đợt dịch {len(target_segments)} câu (Câu #{start_num} ➔ #{end_num})!")
         except OSError as e:
@@ -5867,7 +5867,7 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
-        from core.export.subtitle_parser import parse_srt_content
+        from core.subtitle.subtitle_parser import parse_srt_content
         try:
             with open(file_path, "r", encoding="utf-8", errors="replace") as f:
                 parsed_segments = parse_srt_content(f.read())
@@ -5942,7 +5942,7 @@ class MainWindow(QMainWindow):
             self._last_generated_segment_ids = []
             self.page_export.update_translation_progress(1, 0, 0)
             return
-        from core.utils.translation_detector import (
+        from core.runtime.translation_detector import (
             is_vietnamese_translated,
             find_latest_untranslated_start_index,
         )
@@ -6094,7 +6094,7 @@ class MainWindow(QMainWindow):
                 self._refresh_transcription_context_views()
                 
                 Toast.show_success(self, f"Đã khởi tạo dự án: {data['name']}\nĐừng quên nhấn Ctrl+S để lưu tiến độ nhé!")
-                from core.utils.recent_projects import add_recent_project
+                from core.runtime.recent_projects import add_recent_project
                 add_recent_project(full_project_dir, data["name"], data.get("video_path", ""))
                 self._refresh_recent_projects_menu()
                 if hasattr(self, "page_dashboard") and hasattr(self.page_dashboard, "refresh_recent_projects"):
@@ -6132,7 +6132,7 @@ class MainWindow(QMainWindow):
             self._refresh_transcription_context_views()
             self._last_generated_segment_ids = []
             self._sync_translation_batch_ui()
-            from core.utils.recent_projects import add_recent_project
+            from core.runtime.recent_projects import add_recent_project
             add_recent_project(project_data["bundle_path"], project_data["name"], result.local_path)
             self._refresh_recent_projects_menu()
             if hasattr(self, "page_dashboard") and hasattr(self.page_dashboard, "refresh_recent_projects"):
@@ -6240,7 +6240,7 @@ class MainWindow(QMainWindow):
                     if not editor_path:
                         _, editor_path = self.queue_mgr.get_active_data()
                     if editor_path and os.path.exists(editor_path):
-                        from core.artifacts.artifact_types import ArtifactType
+                        from core.project.artifact_types import ArtifactType
 
                         artifact_type = (
                             ArtifactType.DRAFT
@@ -6388,7 +6388,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "menu_recent") or not self.menu_recent:
             return
         self.menu_recent.clear()
-        from core.utils.recent_projects import get_recent_projects, clear_recent_projects
+        from core.runtime.recent_projects import get_recent_projects, clear_recent_projects
         items = get_recent_projects()
         if not items:
             empty_action = self.menu_recent.addAction("(Trống)")
@@ -6411,7 +6411,7 @@ class MainWindow(QMainWindow):
 
     def _on_remove_recent_project(self, project_dir: str):
         """Xóa một dự án khỏi danh sách gần đây và làm mới giao diện."""
-        from core.utils.recent_projects import remove_recent_project
+        from core.runtime.recent_projects import remove_recent_project
         remove_recent_project(project_dir)
         self._refresh_recent_projects_menu()
         if hasattr(self, "page_dashboard") and hasattr(self.page_dashboard, "refresh_recent_projects"):
@@ -6567,7 +6567,7 @@ class MainWindow(QMainWindow):
             self.video_player.load_video(new_path)
 
         dur_ms = 0
-        from workers.TaskQueue import get_video_duration
+        from core.media.TaskQueue import get_video_duration
         try:
             dur_sec = get_video_duration(new_path)
             if dur_sec > 0:
@@ -6605,7 +6605,7 @@ class MainWindow(QMainWindow):
             self._refresh_transcription_context_views()
 
         try:
-            from core.utils.recent_projects import add_recent_project
+            from core.runtime.recent_projects import add_recent_project
             add_recent_project(proj_dir, cur.name, new_path)
             self._refresh_recent_projects_menu()
             if hasattr(self, "page_dashboard") and hasattr(self.page_dashboard, "refresh_recent_projects"):
@@ -6618,7 +6618,7 @@ class MainWindow(QMainWindow):
     def _open_project_by_path(self, project_dir: str) -> bool:
         """Mở một dự án từ đường dẫn thư mục bundle (.ai-subtitle)."""
         if not project_dir or not os.path.exists(project_dir):
-            from core.utils.recent_projects import remove_recent_project
+            from core.runtime.recent_projects import remove_recent_project
             remove_recent_project(project_dir)
             self._refresh_recent_projects_menu()
             if hasattr(self, "page_dashboard") and hasattr(self.page_dashboard, "refresh_recent_projects"):
@@ -6766,7 +6766,7 @@ class MainWindow(QMainWindow):
             self._last_generated_segment_ids = []
             self._sync_translation_batch_ui()
 
-            from core.utils.recent_projects import add_recent_project
+            from core.runtime.recent_projects import add_recent_project
             cur = getattr(self.project_service, 'current_project', None)
             cur_name = cur.name if cur else os.path.basename(project_dir)
             cur_vid = getattr(cur, 'video_path', '') if cur else ''
@@ -6869,8 +6869,8 @@ class MainWindow(QMainWindow):
             self.append_log(f"❌ [DEBUG] Lỗi: Không tìm thấy file thực tế trên ổ cứng tại: {path}")
             return None
 
-        from core.artifacts.artifact import Artifact
-        from core.artifacts.artifact_types import ArtifactStatus, ArtifactType
+        from core.project.artifact import Artifact
+        from core.project.artifact_types import ArtifactStatus, ArtifactType
 
         artifact = Artifact(
             artifact_id=str(uuid.uuid4()),

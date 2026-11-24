@@ -23,12 +23,12 @@ from PySide6.QtWidgets import ( QLineEdit, QListWidget, QListWidgetItem,
     QWidget,
 )
 
-from core.subtitle_generation.subtitle_generation_request import (
+from core.asr.subtitle_generation_request import (
     SubtitleGenerationRequest,
 )
 from core.project.project_state import TimingState
 from ui.theme import Theme
-from ui.core.icons import get_icon
+from ui.widgets.icons import get_icon
 
 
 class SubtitleGenerationPanel(QWidget):
@@ -804,7 +804,7 @@ class SubtitleGenerationPanel(QWidget):
 
     def _populate_model_combo(self, preferred: str | None = None) -> None:
         """Fill cmb_model with install-status icons; auto-select installed or best-fit model."""
-        from core.services.model_manager import ModelManager
+        from core.project.model_manager import ModelManager
         prev = self.cmb_model.currentData() or preferred
         self.cmb_model.blockSignals(True)
         self.cmb_model.clear()
@@ -830,7 +830,7 @@ class SubtitleGenerationPanel(QWidget):
         """Fill cmb_specialized_model with language-specialized ASR models (kotoba-whisper)."""
         if not hasattr(self, "cmb_specialized_model"):
             return
-        from core.services.model_manager import ModelManager
+        from core.project.model_manager import ModelManager
         prev = self.cmb_specialized_model.currentData() if preferred is None else preferred
         self.cmb_specialized_model.blockSignals(True)
         self.cmb_specialized_model.clear()
@@ -1185,7 +1185,7 @@ class SubtitleGenerationPanel(QWidget):
 
     def _on_model_selection_changed(self, *_args, apply_vad_defaults: bool = True) -> None:
         """Show/hide Download and Delete buttons based on whether selected model is installed."""
-        from core.services.model_manager import ModelManager
+        from core.project.model_manager import ModelManager
         size = self.cmb_model.currentData()
         installed = ModelManager.is_installed(size) if size else False
         self.btn_download_model.setVisible(not installed)
@@ -1218,7 +1218,7 @@ class SubtitleGenerationPanel(QWidget):
         """Show/hide Download and Delete buttons for specialized ASR model."""
         if not hasattr(self, "cmb_specialized_model"):
             return
-        from core.services.model_manager import ModelManager
+        from core.project.model_manager import ModelManager
         model_id = self.cmb_specialized_model.currentData()
         if not model_id:
             self.btn_download_specialized_model.setVisible(False)
@@ -1233,7 +1233,7 @@ class SubtitleGenerationPanel(QWidget):
         self._refresh_vad_guidance_for_model(apply_values=apply_vad_defaults)
 
     def _delete_model_for(self, combo, refresh_fn) -> None:
-        from core.services.model_manager import ModelManager
+        from core.project.model_manager import ModelManager
         from PySide6.QtWidgets import QMessageBox
 
         size = combo.currentData() if combo is not None else None
@@ -1274,7 +1274,7 @@ class SubtitleGenerationPanel(QWidget):
         if self._is_any_service_running():
             return
         from PySide6.QtCore import QThread
-        from core.services.model_manager import ModelManager
+        from core.project.model_manager import ModelManager
 
         size = combo.currentData() if combo is not None else None
         if not size:
@@ -1373,7 +1373,7 @@ class SubtitleGenerationPanel(QWidget):
     def apply_recommended_settings(self, model: str, compute: str) -> None:
         """Apply recommended model and compute type to panel combos."""
         try:
-            from core.services.model_manager import ModelManager
+            from core.project.model_manager import ModelManager
             info = {m["size"]: m["installed"] for m in ModelManager.get_discovery_list()}
             if not info.get(model, False) and any(info.values()):
                 model = self._select_best_model(info, model)
@@ -1531,7 +1531,7 @@ class SubtitleGenerationPanel(QWidget):
             except Exception:
                 live = []
         if live:
-            from core.subtitle_generation.generation_service import SubtitleGenerationService
+            from core.asr.generation_service import SubtitleGenerationService
             unfilled = 0
             for seg in live:
                 txt = str(seg.get("text", "") if isinstance(seg, dict) else "").strip()
@@ -1697,7 +1697,7 @@ class SubtitleGenerationPanel(QWidget):
             video_path = getattr(getattr(project, "source", None), "path", "")
             if video_path and os.path.exists(video_path):
                 try:
-                    from workers.TaskQueue import get_video_duration
+                    from core.media.TaskQueue import get_video_duration
 
                     dur_sec = get_video_duration(video_path)
                     if dur_sec > 0:
@@ -1767,7 +1767,7 @@ class SubtitleGenerationPanel(QWidget):
         if not video_path:
             QMessageBox.warning(self, "Lỗi", "Không tìm thấy đường dẫn Video gốc trong Dự án.")
             return None
-        from core.services.model_manager import ModelManager
+        from core.project.model_manager import ModelManager
 
         effective_model = self._get_effective_model_size()
         spec_info = ModelManager.get_specialized_info(effective_model)
@@ -1998,7 +1998,7 @@ class SubtitleGenerationPanel(QWidget):
         try:
             model_name, profile = self._get_model_vad_profile()
             if fixed_preset is not None:
-                from core.services.model_manager import ModelManager
+                from core.project.model_manager import ModelManager
                 self.chk_vad.setChecked(True)
                 self.chk_word_timestamps.setChecked(
                     True if preset == "cfg9" else ModelManager.supports_word_timestamps(model_name)
@@ -2225,7 +2225,7 @@ class SubtitleGenerationPanel(QWidget):
                 self.cmb_mode.setCurrentIndex(mode_index)
             target_model = timing.model_size
             try:
-                from core.services.model_manager import ModelManager
+                from core.project.model_manager import ModelManager
                 info = {m["size"]: m["installed"] for m in ModelManager.get_discovery_list()}
                 is_default_unconfigured = (
                     timing == TimingState()
@@ -2277,7 +2277,7 @@ class SubtitleGenerationPanel(QWidget):
             )
             fixed_for_saved = self.get_fixed_vad_preset(saved_preset)
             if fixed_for_saved is not None:
-                from core.services.model_manager import ModelManager
+                from core.project.model_manager import ModelManager
                 eff_model = self._get_effective_model_size()
                 if hasattr(self, "chk_word_timestamps"):
                     self.chk_word_timestamps.setChecked(
@@ -2536,7 +2536,7 @@ class SubtitleGenerationPanel(QWidget):
         )
 
     def _on_range_unit_changed(self):
-        from core.subtitle_generation.range_time_input import (
+        from core.asr.range_time_input import (
             RangeInputError, parse_range_value_ms, format_range_value_ms,
         )
         old_unit = getattr(self, "_range_input_unit", "seconds")
@@ -2574,17 +2574,17 @@ class SubtitleGenerationPanel(QWidget):
         self._refresh_range_input_help()
 
     def set_range(self, start_ms: int, end_ms: int):
-        from core.subtitle_generation.range_time_input import format_range_value_ms
+        from core.asr.range_time_input import format_range_value_ms
         unit = getattr(self, "_range_input_unit", "seconds")
         self.txt_start.setText(format_range_value_ms(start_ms, unit))
         self.txt_end.setText(format_range_value_ms(end_ms, unit))
 
     def _on_preview_range_clicked(self):
         from ui.SubEditor import ms_to_time_str
-        from core.subtitle_generation.range_time_input import (
+        from core.asr.range_time_input import (
             RangeInputError, parse_range_value_ms, format_range_value_ms,
         )
-        from core.subtitle_generation.range_validation import RangeValidator, RangeErrorCode
+        from core.asr.range_validation import RangeValidator, RangeErrorCode
         from ui.dialogs.preview_range_dialog import PreviewRangeDialog
 
         try:

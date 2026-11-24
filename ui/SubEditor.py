@@ -6,7 +6,7 @@ import uuid
 
 from PySide6.QtCore import Qt, Signal, QTimer, QEvent, QSize, QMetaMethod
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
-from ui.core.icons import get_icon
+from ui.widgets.icons import get_icon
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -34,21 +34,21 @@ from PySide6.QtWidgets import (
 # Nạp Design System
 from ui.theme import Theme
 from ui.toast import Toast
-from core.subtitle_editing.commands.edit_text_command import EditTextCommand
-from core.subtitle_editing.commands.edit_timing_command import EditTimingCommand
-from core.subtitle_editing.commands.add_command import AddCommand
-from core.subtitle_editing.commands.delete_command import DeleteCommand
-from core.subtitle_editing.commands.merge_command import MergeCommand
-from core.subtitle_editing.commands.split_command import SplitCommand
-from core.subtitle_validation.subtitle_validator import SubtitleValidator
-from core.subtitle_validation.validation_issue import Severity
-from core.subtitle_editing.selection_controller import SelectionSource
-from core.subtitle_editing.subtitle_time_range_filter import (
+from core.subtitle.edit_text_command import EditTextCommand
+from core.subtitle.edit_timing_command import EditTimingCommand
+from core.subtitle.add_command import AddCommand
+from core.subtitle.delete_command import DeleteCommand
+from core.subtitle.merge_command import MergeCommand
+from core.subtitle.split_command import SplitCommand
+from core.subtitle.subtitle_validator import SubtitleValidator
+from core.subtitle.validation_issue import Severity
+from core.subtitle.selection_controller import SelectionSource
+from core.subtitle.subtitle_time_range_filter import (
     TimeRangeValidationError,
     indices_for_time_range,
     parse_minute_range,
 )
-from core.export.subtitle_parser import parse_srt_content
+from core.subtitle.subtitle_parser import parse_srt_content
 
 
 def ms_to_time_str(ms: int) -> str:
@@ -2271,7 +2271,7 @@ class SubtitleEditorWidget(QWidget):
             path, _ = QFileDialog.getSaveFileName(self, "Xuất file SRT", default_name, "SubRip Subtitle (*.srt)")
             if not path: return None
             
-        from core.export.export_service import generate_srt_content
+        from core.subtitle.export_service import generate_srt_content
             
         try:
             with open(path, "w", encoding="utf-8") as f:

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QVBoxLayout,
 )
-from ui.core.icons import get_icon
+from ui.widgets.icons import get_icon
 
 
 class _ObsidianSectionDialog(QDialog):

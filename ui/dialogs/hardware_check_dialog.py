@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.services.hardware_checker import HardwareChecker, HardwareProfile
+from core.project.hardware_checker import HardwareChecker, HardwareProfile
 from ui.theme import Theme
 
 

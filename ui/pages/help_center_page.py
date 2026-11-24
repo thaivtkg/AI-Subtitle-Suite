@@ -1,7 +1,7 @@
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
-from ui.help.shortcut_view import ShortcutView
+from ui.guidance.shortcut_view import ShortcutView
 
 
 class HelpCenterPage(QWidget):

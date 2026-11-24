@@ -10,9 +10,9 @@ from core.timeline.timeline_commands import (
 )
 from core.timeline.timeline_state import TimelineState, TimelineStateManager
 from core.timeline.timeline_undo_manager import UndoRedoManager
-from core.subtitle_editing.commands.timeline_adapter import TimelineCommandAdapter
-from core.subtitle_editing.selection_controller import SelectionSource
-from ui.timeline.subtitle_track import EditMode
+from core.subtitle.timeline_adapter import TimelineCommandAdapter
+from core.subtitle.selection_controller import SelectionSource
+from ui.player.subtitle_track import EditMode
 from ui.toast import Toast
 
 
