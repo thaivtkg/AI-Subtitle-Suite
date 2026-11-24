@@ -241,13 +241,13 @@ Sử dụng kịch bản build tự động hoặc tệp cấu hình spec:
 
 ```powershell
 # Cách 1: Chạy trực tiếp qua Python script
-python build.py
+python tools/build/build.py
 
 # Cách 2: Sử dụng trực tiếp PyInstaller với file Spec
-pyinstaller --noconfirm --clean "AI Subtitle Suite.spec"
+pyinstaller --noconfirm --clean "tools/build/AI Subtitle Suite.spec"
 
 # Cách 3: Chạy script đóng gói tự động hóa (PowerShell)
-.\tools\build_windows.ps1
+.\tools\build\build_windows.ps1
 ```
 
 Gói nhị phân hoàn chỉnh được xuất ra tại thư mục `dist/AI Subtitle Suite/`.

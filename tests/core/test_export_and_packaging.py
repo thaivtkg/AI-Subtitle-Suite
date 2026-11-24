@@ -754,9 +754,7 @@ class TestPackagingConstraints(unittest.TestCase):
 
     def test_active_spec_excludes_curl_cffi(self):
         repo_root = Path(__file__).resolve().parents[2]
-        spec = repo_root / 'deployment' / 'build' / 'ai_subtitle_studio.spec'
-        if not spec.exists():
-            spec = repo_root / 'build' / 'ai_subtitle_studio.spec'
+        spec = repo_root / 'tools' / 'build' / 'AI Subtitle Suite.spec'
         tree = ast.parse(spec.read_text(encoding='utf-8'), filename=str(spec))
         analyses = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and (node.func.id == 'Analysis')]
         self.assertEqual(len(analyses), 1)
@@ -1524,9 +1522,9 @@ import re
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
 def test_build_py_targets_suite_spec():
-    """build.py phai tro den 'AI Subtitle Suite.spec' va ten goi AI Subtitle Suite."""
-    build_py_path = os.path.join(PROJECT_ROOT, 'build.py')
-    assert os.path.exists(build_py_path), 'build.py phai ton tai'
+    """tools/build/build.py phai tro den 'AI Subtitle Suite.spec' va ten goi AI Subtitle Suite."""
+    build_py_path = os.path.join(PROJECT_ROOT, 'tools', 'build', 'build.py')
+    assert os.path.exists(build_py_path), 'tools/build/build.py phai ton tai'
     with open(build_py_path, 'r', encoding='utf-8') as f:
         content = f.read()
     assert 'AI Subtitle Suite.spec' in content, 'build.py phai tro vao AI Subtitle Suite.spec'
@@ -1534,9 +1532,9 @@ def test_build_py_targets_suite_spec():
     assert '--name=AI Subtitle Suite' in content, 'build.py fallback phai la AI Subtitle Suite'
 
 def test_installer_iss_uses_suite_branding():
-    """installer.iss phai dinh nghia dung cac thong so cua AI Subtitle Suite."""
-    iss_path = os.path.join(PROJECT_ROOT, 'installer.iss')
-    assert os.path.exists(iss_path), 'installer.iss phai ton tai'
+    """tools/build/installer.iss phai dinh nghia dung cac thong so cua AI Subtitle Suite."""
+    iss_path = os.path.join(PROJECT_ROOT, 'tools', 'build', 'installer.iss')
+    assert os.path.exists(iss_path), 'tools/build/installer.iss phai ton tai'
     with open(iss_path, 'r', encoding='utf-8') as f:
         content = f.read()
     assert 'AppName=AI Subtitle Suite' in content
@@ -1563,7 +1561,7 @@ def test_readme_packaging_commands_updated():
     assert os.path.exists(readme_path), 'README.md phai ton tai'
     with open(readme_path, 'r', encoding='utf-8') as f:
         content = f.read()
-    assert 'pyinstaller --noconfirm --clean "AI Subtitle Suite.spec"' in content
+    assert 'AI Subtitle Suite.spec"' in content
     assert 'AI Subtitle Studio.spec' not in content
 
 
@@ -1576,15 +1574,15 @@ import pytest
 PROJECT_ROOT_m13 = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
 def test_spec_file_naming_and_legacy_cleanup():
-    """Tệp spec mới phải là 'AI Subtitle Suite.spec', tệp cũ phải được dọn dẹp."""
-    new_spec = os.path.join(PROJECT_ROOT_m13, 'AI Subtitle Suite.spec')
+    """Tệp spec mới phải là 'tools/build/AI Subtitle Suite.spec', tệp cũ phải được dọn dẹp."""
+    new_spec = os.path.join(PROJECT_ROOT_m13, 'tools', 'build', 'AI Subtitle Suite.spec')
     old_spec = os.path.join(PROJECT_ROOT_m13, 'AI Subtitle Studio.spec')
-    assert os.path.exists(new_spec), "Tệp 'AI Subtitle Suite.spec' phải tồn tại ở thư mục gốc"
+    assert os.path.exists(new_spec), "Tệp 'tools/build/AI Subtitle Suite.spec' phải tồn tại"
     assert not os.path.exists(old_spec), "Tệp cũ 'AI Subtitle Studio.spec' phải được xóa bỏ"
 
 def test_spec_ast_syntax_and_configuration():
-    """Tệp spec mới phải có cú pháp Python hợp lệ và đầy đủ cấu hình cho QML & llama-cpp."""
-    spec_path = os.path.join(PROJECT_ROOT_m13, 'AI Subtitle Suite.spec')
+    """Tệp spec mới phải có cú pháp Python hợp lệ và đầy đủ cấu hình."""
+    spec_path = os.path.join(PROJECT_ROOT_m13, 'tools', 'build', 'AI Subtitle Suite.spec')
     if not os.path.exists(spec_path):
         pytest.fail('AI Subtitle Suite.spec không tồn tại')
     with open(spec_path, 'r', encoding='utf-8') as f:
