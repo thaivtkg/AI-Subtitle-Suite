@@ -159,6 +159,10 @@ class TimingBatchWorker(QThread):
                 cleaned_text, duration_s=seg_dur_s, no_speech_prob=no_speech_prob
             ):
                 return []
+            if bool(getattr(self.request, "moan_filter", False)) and SubtitleGenerationValidator.is_pure_moan_or_breath(
+                cleaned_text
+            ):
+                return []
             req_lang = getattr(self.request, "language", None)
             if SubtitleGenerationValidator.is_high_cps_hallucination(
                 cleaned_text,
@@ -628,11 +632,13 @@ class TimingBatchWorker(QThread):
             # [S7.2-T14] Ép Model Manager quyết định đường dẫn tải
             ModelManager.ensure_windows_hf_no_symlink()
             safe_model_path = ModelManager.get_model_path_for_inference(self.request.model_size)
+            is_offline_local = os.path.isdir(safe_model_path)
             model = WhisperModel(
                 safe_model_path,
                 device=device, 
                 compute_type=compute_type,
-                download_root=str(RuntimePaths.get_models_dir())
+                download_root=str(RuntimePaths.get_models_dir()),
+                local_files_only=is_offline_local,
             )
 
             vad_filter = self.request.use_vad
@@ -667,6 +673,7 @@ class TimingBatchWorker(QThread):
                             device=device,
                             compute_type=compute_type,
                             download_root=str(RuntimePaths.get_models_dir()),
+                            local_files_only=is_offline_local,
                         )
                         self.effective_compute_signal.emit(compute_type)
 
@@ -685,6 +692,7 @@ class TimingBatchWorker(QThread):
 
                 audio_filter = FasterWhisperService.build_ffmpeg_audio_filter(
                     speech_filter=bool(getattr(self.request, "speech_filter", False)),
+                    moan_filter=bool(getattr(self.request, "moan_filter", False)),
                 )
                 cmd = [
                     RuntimePaths.get_ffmpeg_exe(), "-y",

@@ -63,7 +63,8 @@ def get_whisper_model(model_size, compute_type):
             safe_model_path, # <--- TRUYỀN ĐƯỜNG DẪN QUYẾT ĐỊNH VÀO ĐÂY
             device=device, 
             compute_type=compute_type,
-            download_root=str(models_dir)
+            download_root=str(models_dir),
+            local_files_only=os.path.isdir(safe_model_path),
         )
         _cached_model_size = model_size
     return _cached_model

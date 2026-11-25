@@ -29,6 +29,34 @@ def test_model_manager_specialized_models_discovery_and_snapshot_resolution(tmp_
         assert ModelManager.get_model_path_for_inference('kotoba-whisper-v2.0') == str(snap)
         assert ModelManager.get_model_path_for_inference('kotoba-whisper-v2.2') == 'RoachLin/kotoba-whisper-v2.2-faster'
 
+
+def test_standard_model_offline_snapshot_resolution_and_incomplete_guard(tmp_path):
+    # Incomplete snapshot (config.json only, missing model.bin) must NOT be treated as offline-ready
+    bad_snap = tmp_path / 'models--Systran--faster-whisper-large-v3' / 'snapshots' / 'incomplete'
+    bad_snap.mkdir(parents=True)
+    (bad_snap / 'config.json').write_text('{}', encoding='utf-8')
+    with patch('core.runtime.runtime_paths.RuntimePaths.get_models_dir', return_value=tmp_path):
+        assert ModelManager.is_installed('large-v3') is False
+        assert ModelManager.get_model_path_for_inference('large-v3') == 'large-v3'
+
+    # Complete snapshot (config.json + model.bin) resolves directly to local folder with local_files_only=True
+    (bad_snap / 'model.bin').write_bytes(b'weights')
+    seen_calls = []
+
+    def fake_whisper_model(path, **kw):
+        seen_calls.append((path, kw))
+        return MagicMock()
+
+    service = FasterWhisperService(device='cpu')
+    with patch('core.runtime.runtime_paths.RuntimePaths.get_models_dir', return_value=tmp_path), \
+         patch('faster_whisper.WhisperModel', side_effect=fake_whisper_model):
+        assert ModelManager.is_installed('large-v3') is True
+        assert ModelManager.get_model_path_for_inference('large-v3') == str(bad_snap)
+        service.load_model('large-v3', 'int8')
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0] == str(bad_snap)
+    assert seen_calls[0][1]['local_files_only'] is True
+
 def test_language_utils_prompt_and_hotwords():
     assert get_initial_prompt_for_language('ja') == ''
     ctx = SimpleNamespace(context='Anime scene', glossary=['黒崎 -> Kurosaki', '御影 = Mikage', '黒崎 -> duplicate', '天城'])

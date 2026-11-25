@@ -113,7 +113,29 @@ class FasterWhisperService:
         return True
 
     @staticmethod
-    def build_ffmpeg_audio_filter(speech_filter: bool = False, audio_boost: bool = False) -> Optional[str]:
+    def build_ffmpeg_audio_filter(
+        speech_filter: bool = False,
+        audio_boost: bool = False,
+        moan_filter: bool = False,
+    ) -> Optional[str]:
+        if moan_filter:
+            # Ghìm đỉnh hét/rên đột ngột (makeup=1, không dùng highshelf để giữ phụ âm thì thầm)
+            comp = "acompressor=threshold=-20dB:ratio=3:attack=5:release=120:makeup=1"
+            if speech_filter and audio_boost:
+                return (
+                    f"highpass=f=80,lowpass=f=7800,{comp},"
+                    "dynaudnorm=f=150:g=15:m=20:p=0.92,"
+                    "alimiter=limit=0.95:attack=5:release=50"
+                )
+            if speech_filter:
+                return (
+                    f"highpass=f=80,lowpass=f=7800,{comp},"
+                    "dynaudnorm=f=150:g=15,"
+                    "alimiter=limit=0.95:attack=5:release=50"
+                )
+            if audio_boost:
+                return f"{comp},volume=2.0,alimiter=limit=0.95:attack=5:release=50"
+            return f"{comp},dynaudnorm=f=150:g=15,alimiter=limit=0.95:attack=5:release=50"
         if speech_filter and audio_boost:
             # Tăng trần dynaudnorm mượt kèm alimiter thay vì chồng volume=2.0 gây vỡ/cắt đỉnh sóng
             return (
@@ -399,6 +421,7 @@ class FasterWhisperService:
                 device=self.device,
                 compute_type=effective_compute,
                 download_root=str(models_dir),
+                local_files_only=os.path.isdir(model_path),
             )
             self.current_model_size = model_size
             self.current_compute_type = effective_compute
@@ -533,6 +556,8 @@ class FasterWhisperService:
                 on_progress if on_progress is not None else self._batch_progress_callback
             )
 
+            moan_filter_enabled = bool(getattr(request, "moan_filter", False))
+
             def _consume_segments(segments_iter):
                 collected = []
                 valid_count = 0
@@ -545,6 +570,10 @@ class FasterWhisperService:
                         seg_text
                         and not self.is_high_compression_hallucination(seg)
                         and not SubtitleGenerationValidator.is_hallucination(seg_text)
+                        and not (
+                            moan_filter_enabled
+                            and SubtitleGenerationValidator.is_pure_moan_or_breath(seg_text)
+                        )
                     ):
                         valid_count += 1
                     if callable(progress_cb):
@@ -664,11 +693,12 @@ class FasterWhisperService:
             clean_batch_cache: Optional[list] = None
             consumed_clean_indices: set[int] = set()
             retry_counter = 0
+            saw_moan_filtered = False
 
             def _convert_segment(
                 segment, seg_offset_ms: int, allow_echo_retry: bool
             ) -> Tuple[list[WhisperSegmentResult], bool]:
-                nonlocal clean_batch_cache, retry_counter
+                nonlocal clean_batch_cache, retry_counter, saw_moan_filtered
                 if is_cancelled():
                     return [], True
                 if self.is_high_compression_hallucination(segment):
@@ -688,6 +718,8 @@ class FasterWhisperService:
                     )
                 )
                 if not cleaned_text:
+                    if moan_filter_enabled and SubtitleGenerationValidator.is_pure_moan_or_breath(raw_text):
+                        saw_moan_filtered = True
                     return [], False
                 seg_dur_s = max(0.0, new_end_sec - orig_start)
                 if SubtitleGenerationValidator.is_low_cps_courtesy_hallucination(
@@ -695,6 +727,11 @@ class FasterWhisperService:
                     duration_s=seg_dur_s,
                     no_speech_prob=getattr(segment, "no_speech_prob", None),
                 ):
+                    return [], False
+                if moan_filter_enabled and SubtitleGenerationValidator.is_pure_moan_or_breath(
+                    cleaned_text
+                ):
+                    saw_moan_filtered = True
                     return [], False
 
                 is_echo = has_glossary_bias and (
@@ -827,7 +864,11 @@ class FasterWhisperService:
                         res.text = filtered_text
                         filtered_results.append(res)
                 results = filtered_results
-            return SubtitleGenerationResult(batch.batch_id, results)
+            return SubtitleGenerationResult(
+                batch.batch_id,
+                results,
+                moan_filtered=bool(moan_filter_enabled and not results and saw_moan_filtered),
+            )
         except Exception as exc:
             return SubtitleGenerationResult(batch.batch_id, [], str(exc))
         finally:
@@ -864,6 +905,7 @@ class FasterWhisperService:
         audio_filter = FasterWhisperService.build_ffmpeg_audio_filter(
             speech_filter=bool(getattr(request, "speech_filter", False)),
             audio_boost=bool(getattr(request, "audio_boost", False)),
+            moan_filter=bool(getattr(request, "moan_filter", False)),
         )
         if audio_filter:
             command.extend(["-af", audio_filter])

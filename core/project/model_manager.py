@@ -113,7 +113,7 @@ class ModelManager:
                         if (
                             snapshot_stat is not None
                             and stat.S_ISDIR(snapshot_stat.st_mode)
-                            and ModelManager._storage_stat(snapshot / "config.json", operation, models_dir) is not None
+                            and ModelManager._has_ct2_files(snapshot, operation, models_dir)
                         ):
                             return snapshot
         return None
@@ -135,10 +135,9 @@ class ModelManager:
         if ModelManager._has_ct2_files(offline_path, "resolve model", models_dir):
             return str(offline_path)
 
-        if resolved != model_size:
-            snapshot = ModelManager._find_cached_snapshot(models_dir, model_size, "resolve model")
-            if snapshot is not None:
-                return str(snapshot)
+        snapshot = ModelManager._find_cached_snapshot(models_dir, model_size, "resolve model")
+        if snapshot is not None:
+            return str(snapshot)
 
         return resolved
 
