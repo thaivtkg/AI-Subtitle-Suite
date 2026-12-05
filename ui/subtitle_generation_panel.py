@@ -1,7 +1,7 @@
 import os
 import uuid
 
-from PySide6.QtCore import Qt, Signal, Slot, QSize
+from PySide6.QtCore import Qt, Signal, Slot, QSize, QTimer
 from PySide6.QtWidgets import ( QLineEdit, QListWidget, QListWidgetItem,
 
     QCheckBox,
@@ -99,6 +99,10 @@ class SubtitleGenerationPanel(QWidget):
         self.cmb_subtitle_source = QComboBox()
         self.cmb_subtitle_source.addItem("Auto-detected SRT", "default")
         self.cmb_subtitle_source.setFixedHeight(32)
+        self.cmb_subtitle_source.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cmb_subtitle_source.setMinimumContentsLength(12)
         self.cmb_subtitle_source.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         source_h_layout.addWidget(self.cmb_subtitle_source, 1)
         
@@ -161,7 +165,7 @@ class SubtitleGenerationPanel(QWidget):
         self._refresh_range_input_help()
 
         self.btn_range_timeline = QPushButton("Lấy từ vùng Timeline")
-        self.btn_range_timeline.setIcon(get_icon("clock", "#94A3B8", 14))
+        self.btn_range_timeline.setIcon(get_icon("clock", Theme.TEXT_SECONDARY, 14))
         self.btn_range_timeline.setIconSize(QSize(14, 14))
         self.btn_range_timeline.setProperty("variant", "secondary")
         self.btn_range_timeline.setFixedHeight(34)
@@ -227,7 +231,7 @@ class SubtitleGenerationPanel(QWidget):
             if hint_text is not None:
                 hint_lbl = QLabel(hint_text)
                 hint_lbl.setWordWrap(False)
-                hint_lbl.setStyleSheet("color: #64748B; font-size: 11px; background: transparent;")
+                hint_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED}; font-size: 11px; background: transparent;")
                 if tooltip:
                     hint_lbl.setToolTip(tooltip)
                 row.addWidget(hint_lbl)
@@ -301,7 +305,7 @@ class SubtitleGenerationPanel(QWidget):
         model_row.addStretch()
         model_layout.addLayout(model_row)
 
-        # --- Specialized Language ASR Model row (kotoba-whisper-v2.0 / v2.2) ---
+        # --- Specialized Language ASR Model row (kotoba-whisper-v2.1) ---
         spec_row = QHBoxLayout()
         spec_row.setContentsMargins(0, 2, 0, 2)
         spec_row.setSpacing(10)
@@ -356,6 +360,10 @@ class SubtitleGenerationPanel(QWidget):
         self.cmb_language = QComboBox()
         self.cmb_language.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.cmb_language.addItems(["Auto Detect", "vi", "en", "ja", "ko", "zh"])
+        default_lang_idx = self.cmb_language.findText(self._get_default_asr_language())
+        if default_lang_idx >= 0:
+            self.cmb_language.setCurrentIndex(default_lang_idx)
+        self._configure_combo_popup(self.cmb_language, min_popup_width=188)
         model_layout.addLayout(_kv_row("Language:", self.cmb_language, fixed_width=model_box_width))
         settings_layout.addWidget(self.model_group)
 
@@ -452,7 +460,7 @@ class SubtitleGenerationPanel(QWidget):
             min_width=148,
             hint_text="↑ Gộp câu dài · ↓ Tách câu vụn",
             tooltip=(
-                "Thời gian im lặng tối thiểu để tách câu (CFG-9: 300ms).\n"
+                "Thời gian im lặng tối thiểu để tách câu (Reverb: 200ms).\n"
                 "• Tăng (400–800ms): Gộp các nhịp nghỉ ngắn thành câu dài.\n"
                 "• Giảm (150–250ms): Tách câu nhanh, dễ chia nhỏ câu thoại."
             ),
@@ -471,7 +479,7 @@ class SubtitleGenerationPanel(QWidget):
             min_width=148,
             hint_text="↑ Lọc tạp âm · ↓ Bắt tiếng thì thầm",
             tooltip=(
-                "Ngưỡng nhạy phát hiện giọng nói (CFG-9: 0.35).\n"
+                "Ngưỡng nhạy phát hiện giọng nói (Reverb: 0.10, tắt VAD mặc định).\n"
                 "• Tăng (0.45–0.60): Lọc nhạc nền/tạp âm gắt hơn, nhưng dễ bỏ sót tiếng nói nhỏ.\n"
                 "• Giảm (0.20–0.30): Bắt nhạy tiếng thì thầm/lẩm bẩm, nhưng dễ nhận nhầm tạp âm."
             ),
@@ -490,7 +498,7 @@ class SubtitleGenerationPanel(QWidget):
             min_width=148,
             hint_text="↑ Chống cụt âm · ↓ Bám sát tiếng",
             tooltip=(
-                "Khoảng đệm mở rộng đầu và cuối câu (CFG-9: 300ms).\n"
+                "Khoảng đệm mở rộng đầu và cuối câu (Reverb: 350ms).\n"
                 "• Tăng (350–500ms): Chống nuốt âm đầu/âm cuối câu.\n"
                 "• Giảm (100–200ms): Timing bám sát khẩu hình nhưng dễ cụt chữ cuối."
             ),
@@ -510,7 +518,7 @@ class SubtitleGenerationPanel(QWidget):
             min_width=148,
             hint_text="↑ Cho phép câu dài · ↓ Ép ngắt câu",
             tooltip=(
-                "Độ dài tối đa của 1 câu phụ đề (CFG-9: 6.0s).\n"
+                "Độ dài tối đa của 1 câu phụ đề (Reverb: 15.0s).\n"
                 "• Tăng (8–15s): Cho phép câu độc thoại kéo dài.\n"
                 "• Giảm (3–5s): Ép cắt thành các câu ngắn dễ đọc."
             ),
@@ -539,28 +547,56 @@ class SubtitleGenerationPanel(QWidget):
         )
         self.chk_apply_preset_rescan.setChecked(False)
         asr_vad_layout.addWidget(self.chk_apply_preset_rescan)
+
+        self.chk_moan_filter = QCheckBox(
+            "Lọc tiếng rên / thở (ASR + Timing + Nghe thử)"
+        )
+        self.chk_moan_filter.setObjectName("chk_moan_filter")
+        self.chk_moan_filter.setToolTip(
+            "Bật để:\n"
+            "• Lọc bỏ các dòng chỉ toàn thán từ rên/thở (あぁっ, はぁっ, ん…) khỏi ASR & Timing (bảo vệ từ thật như はい, いい, うん).\n"
+            "• Nén nhẹ đỉnh hét/rít bằng FFmpeg (acompressor) để tránh mất giọng thì thầm bên cạnh.\n"
+            "• Bật nghe thử A/B âm thanh đã lọc trực tiếp trên Video Player."
+        )
+        self.chk_moan_filter.setChecked(False)
+        asr_vad_layout.addWidget(self.chk_moan_filter)
         settings_layout.addWidget(self.asr_vad_group)
 
+        # 196px keeps both controls identical in size without clipping "Segment-based (Count)" (edit_w=140 >= 137px).
+        batch_control_width = 196
         self.cmb_batch_mode = QComboBox()
-        self.cmb_batch_mode.addItem("Time-based (Minutes)", "time")
         self.cmb_batch_mode.addItem("Segment-based (Count)", "segments")
-        self.cmb_batch_mode.setMinimumWidth(160)
         self.cmb_batch_mode.setFixedHeight(32)
-        advanced_layout.addLayout(_kv_row("Batch Mode:", self.cmb_batch_mode, expand=True))
+        advanced_layout.addLayout(_kv_row("Batch Mode:", self.cmb_batch_mode, fixed_width=batch_control_width))
 
         self.spin_batch_val = QSpinBox()
-        self.spin_batch_val.setRange(1, 30)
+        self.spin_batch_val.setRange(1, 50)
         self.spin_batch_val.setValue(5)
-        self.spin_batch_val.setSuffix(" min")
+        self.spin_batch_val.setSuffix(" segs")
         self.spin_batch_val.setFixedHeight(32)
         # Compatibility alias for existing timing-panel integrations.
         self.spin_batch = self.spin_batch_val
         self.lbl_batch_size_hint = QLabel("")
-        self.lbl_batch_size_hint.setWordWrap(False)
-        self.lbl_batch_size_hint.setStyleSheet("color: #64748B; font-size: 11px; background: transparent;")
-        batch_row = _kv_row("Batch Size:", self.spin_batch_val)
-        batch_row.insertWidget(batch_row.count() - 1, self.lbl_batch_size_hint)
+        self.lbl_batch_size_hint.setWordWrap(True)
+        self.lbl_batch_size_hint.setVisible(False)
+        self.lbl_batch_size_hint.setStyleSheet(
+            f"color: {Theme.TEXT_MUTED}; font-size: 11px; background: transparent; padding-left: 118px;"
+        )
+        batch_row = _kv_row("Batch Size:", self.spin_batch_val, fixed_width=batch_control_width)
         advanced_layout.addLayout(batch_row)
+        advanced_layout.addWidget(self.lbl_batch_size_hint)
+        self.chk_direct_segment_asr = QCheckBox("Bỏ qua Timing sẵn, gen tiếp N câu mới")
+        self.chk_direct_segment_asr.setObjectName("chk_direct_segment_asr")
+        self.chk_direct_segment_asr.setToolTip(
+            "Khi bật, chế độ Segment-based trong Full Subtitle sẽ bỏ qua các câu Timing trống "
+            "và tạo trực tiếp N câu mới (cả timing + nội dung) nối tiếp sau câu cuối cùng."
+        )
+        self.chk_direct_segment_asr.setChecked(False)
+        self.chk_direct_segment_asr.setVisible(False)
+        self.chk_direct_segment_asr.toggled.connect(
+            lambda _checked: self._sync_batch_spin_limits(reset_default=True)
+        )
+        advanced_layout.addWidget(self.chk_direct_segment_asr)
         self.cmb_batch_mode.currentIndexChanged.connect(
             lambda _index: self._on_batch_mode_changed()
         )
@@ -571,6 +607,8 @@ class SubtitleGenerationPanel(QWidget):
         self.spin_max_speech.valueChanged.connect(self._on_vad_param_edited)
         self.chk_condition_on_previous_text.toggled.connect(self._on_timing_setting_changed)
         self.chk_apply_preset_rescan.toggled.connect(self._on_timing_setting_changed)
+        self.chk_moan_filter.toggled.connect(self._on_timing_setting_changed)
+        self.chk_moan_filter.toggled.connect(self._on_moan_filter_toggled)
         self.chk_fix_overlap.toggled.connect(self._on_timing_setting_changed)
         self.spin_overlap_gap.valueChanged.connect(self._on_timing_setting_changed)
         self.cmb_model.currentTextChanged.connect(self._on_timing_setting_changed)
@@ -579,9 +617,10 @@ class SubtitleGenerationPanel(QWidget):
         self.chk_vad.toggled.connect(self._on_timing_setting_changed)
         self.chk_music_mode.toggled.connect(self._on_timing_setting_changed)
         self.cmb_language.currentIndexChanged.connect(self._on_timing_setting_changed)
+        self.cmb_language.currentTextChanged.connect(self._on_language_setting_changed)
         settings_layout.addWidget(advanced_group)
         # --- PHASE 3: GENERATION HISTORY ---
-        self.history_group = QGroupBox("↩ Generation History")
+        self.history_group = QGroupBox("Generation History")
         history_layout = QVBoxLayout(self.history_group)
         history_layout.setContentsMargins(12, 12, 12, 12)
         
@@ -591,12 +630,27 @@ class SubtitleGenerationPanel(QWidget):
         self.history_list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         history_layout.addWidget(self.history_list)
         
+        history_actions_row = QHBoxLayout()
+        history_actions_row.setSpacing(6)
+
         self.btn_rollback = QPushButton("Khôi phục (Rollback)")
         self.btn_rollback.setProperty("variant", "danger")
         self.btn_rollback.setFixedHeight(34)
         self.btn_rollback.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.btn_rollback.setEnabled(False)
-        history_layout.addWidget(self.btn_rollback)
+        history_actions_row.addWidget(self.btn_rollback, stretch=1)
+
+        self.btn_clear_history = QPushButton("Xóa lịch sử")
+        self.btn_clear_history.setObjectName("btn_clear_generation_history")
+        self.btn_clear_history.setProperty("variant", "secondary")
+        self.btn_clear_history.setFixedHeight(34)
+        self.btn_clear_history.setToolTip(
+            "Xóa toàn bộ các mốc lịch sử tạo phụ đề của nguồn hiện tại (không ảnh hưởng phụ đề đang mở)."
+        )
+        self.btn_clear_history.setEnabled(False)
+        history_actions_row.addWidget(self.btn_clear_history)
+
+        history_layout.addLayout(history_actions_row)
         
         
         # Quick Rollback row
@@ -622,6 +676,7 @@ class SubtitleGenerationPanel(QWidget):
         
         self.history_list.itemSelectionChanged.connect(self._on_history_selection_changed)
         self.btn_rollback.clicked.connect(self._on_rollback_clicked)
+        self.btn_clear_history.clicked.connect(self._on_clear_history_clicked)
         # -----------------------------------
 
         settings_layout.addStretch()
@@ -639,9 +694,13 @@ class SubtitleGenerationPanel(QWidget):
         self.lbl_status.setAlignment(Qt.AlignCenter)
         self.lbl_status.setProperty("class", "Caption")
         self.lbl_status.setStyleSheet(f"background: transparent; color: {Theme.TEXT_PRIMARY};")
+        self._status_clear_timer = QTimer(self)
+        self._status_clear_timer.setSingleShot(True)
+        self._status_clear_timer.timeout.connect(self._clear_transient_status)
         footer_layout.addWidget(self.lbl_status)
 
-        self.progress_bar = QProgressBar()
+        from ui.widgets.smooth_progress_bar import SmoothProgressBar
+        self.progress_bar = SmoothProgressBar()
         self.progress_bar.setObjectName("pbar_generation")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -649,23 +708,6 @@ class SubtitleGenerationPanel(QWidget):
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setAlignment(Qt.AlignCenter)
         self.progress_bar.setFormat("0%")
-        self.progress_bar.setStyleSheet(f"""
-            QProgressBar#pbar_generation {{
-                background-color: {Theme.SURFACE_SOFT};
-                border: 1px solid {Theme.BORDER};
-                border-radius: 6px;
-                min-height: 20px;
-                max-height: 22px;
-                text-align: center;
-                color: #FFFFFF;
-                font-size: 11px;
-                font-weight: 700;
-            }}
-            QProgressBar#pbar_generation::chunk {{
-                background: {Theme.PRIMARY_GRADIENT};
-                border-radius: 5px;
-            }}
-        """)
         footer_layout.addWidget(self.progress_bar)
 
         button_layout = QHBoxLayout()
@@ -732,8 +774,37 @@ class SubtitleGenerationPanel(QWidget):
             shortcut_btn.show()
         return section
 
+    @staticmethod
+    def _configure_combo_popup(combo: QComboBox, min_popup_width: int = 240) -> None:
+        if combo is None or not hasattr(combo, "view"):
+            return
+        view = combo.view()
+        if view is None:
+            return
+        view.setTextElideMode(Qt.TextElideMode.ElideNone)
+        fm = combo.fontMetrics()
+        max_w = max(
+            (fm.horizontalAdvance(combo.itemText(i)) for i in range(combo.count())),
+            default=0,
+        )
+        view.setMinimumWidth(max(int(min_popup_width), int(combo.width()), int(max_w) + 56))
+
+    def set_model_combo_width(self, width: int) -> None:
+        for combo in (
+            getattr(self, "cmb_model", None),
+            getattr(self, "cmb_specialized_model", None),
+            getattr(self, "cmb_compute", None),
+            getattr(self, "cmb_language", None),
+        ):
+            if combo is None:
+                continue
+            if hasattr(combo, "setFixedWidth"):
+                combo.setFixedWidth(int(width))
+            self._configure_combo_popup(combo, min_popup_width=max(260, int(width)))
+
     def take_model_config_widget(self):
         """Detach Model Configuration group for hosting inside ModelConfigDialog."""
+        self.set_model_combo_width(276)
         return self._detach_section_widget("model_group", "btn_open_model_config_dialog")
 
     def take_asr_vad_config_widget(self):
@@ -824,6 +895,7 @@ class SubtitleGenerationPanel(QWidget):
             if self.cmb_model.itemData(i) == target:
                 self.cmb_model.setCurrentIndex(i)
                 break
+        self._configure_combo_popup(self.cmb_model, min_popup_width=260)
         self._on_model_selection_changed()
 
     def _populate_specialized_model_combo(self, preferred: str | None = None) -> None:
@@ -852,6 +924,7 @@ class SubtitleGenerationPanel(QWidget):
         target = prev or ""
         idx = self.cmb_specialized_model.findData(target)
         self.cmb_specialized_model.setCurrentIndex(idx if idx >= 0 else 0)
+        self._configure_combo_popup(self.cmb_specialized_model, min_popup_width=280)
         self._on_specialized_model_selection_changed()
 
     @staticmethod
@@ -884,14 +957,16 @@ class SubtitleGenerationPanel(QWidget):
     _FIXED_VAD_PRESETS = (
         {
             "key": "cfg9",
-            "label": "CFG-9 Anime JA",
-            "short_label": "CFG-9",
+            "label": "Giọng vang / Bắt trọn Timing (Reverb)",
+            "short_label": "Giọng vang / Reverb",
             "scope": "all",
-            "min_silence": 300,
-            "threshold": 0.35,
-            "speech_pad": 300,
-            "max_speech": 6.0,
-            "condition_on_previous_text": True,
+            "use_vad": False,
+            "min_silence": 200,
+            "threshold": 0.10,
+            "speech_pad": 350,
+            "max_speech": 15.0,
+            "condition_on_previous_text": False,
+            "moan_filter": False,
         },
         {
             "key": "anime_ja_large_v3",
@@ -925,6 +1000,7 @@ class SubtitleGenerationPanel(QWidget):
             "speech_pad": 250,
             "max_speech": 6.0,
             "condition_on_previous_text": False,
+            "moan_filter": True,
         },
     )
 
@@ -1110,6 +1186,7 @@ class SubtitleGenerationPanel(QWidget):
         finally:
             self.cmb_vad_preset.blockSignals(False)
             self._updating_vad_preset = False
+        self._configure_combo_popup(self.cmb_vad_preset, min_popup_width=290)
         return fell_back_to_standard
 
     def _refresh_vad_guidance_for_model(self, *, apply_values: bool = False) -> None:
@@ -1171,6 +1248,11 @@ class SubtitleGenerationPanel(QWidget):
             hints["vad_threshold"] = "↑ Lọc BGM/SFX · Tokusatsu gợi ý 0.35"
             hints["speech_pad"] = "↑ Gọn tiếng thở · Tokusatsu gợi ý 250ms"
             hints["max_speech"] = "↑ Độc thoại gọn · Tokusatsu gợi ý 5–6s"
+        elif preset_key == "cfg9":
+            hints["min_silence"] = "↑ Gộp câu · Giọng vang gợi ý 200ms"
+            hints["vad_threshold"] = "↓ Bắt giọng vang/thì thầm · Reverb gợi ý 0.10 (tắt VAD)"
+            hints["speech_pad"] = "↑ Giữ đuôi vang · Reverb gợi ý 350ms"
+            hints["max_speech"] = "↑ Tránh cắt vụn gây ảo giác · Reverb gợi ý 15s"
         for key in ("min_silence", "vad_threshold", "speech_pad", "max_speech"):
             entry = row_widgets.get(key)
             if not entry:
@@ -1369,6 +1451,7 @@ class SubtitleGenerationPanel(QWidget):
             if self.cmb_compute.itemData(i) == recommended:
                 self.cmb_compute.setCurrentIndex(i)
                 break
+        self._configure_combo_popup(self.cmb_compute, min_popup_width=260)
 
     def apply_recommended_settings(self, model: str, compute: str) -> None:
         """Apply recommended model and compute type to panel combos."""
@@ -1454,7 +1537,7 @@ class SubtitleGenerationPanel(QWidget):
             for ctrl_name in (
                 "cmb_vad_preset", "spin_min_silence", "spin_vad_threshold",
                 "spin_speech_pad", "spin_max_speech", "chk_condition_on_previous_text",
-                "chk_apply_preset_rescan",
+                "chk_apply_preset_rescan", "chk_moan_filter",
                 "chk_music_mode", "btn_download_model", "btn_delete_model",
                 "cmb_specialized_model", "btn_download_specialized_model", "btn_delete_specialized_model",
                 "cmb_subtitle_source", "btn_add_external_srt", "cmb_range_unit",
@@ -1497,30 +1580,6 @@ class SubtitleGenerationPanel(QWidget):
     @Slot()
     def _on_batch_mode_changed(self):
         """Update batch-value range and suffix for the selected mode."""
-        if (
-            self.cmb_batch_mode.currentData() == "segments"
-            and not self._is_timing_mode()
-            and not self._timing_segments_available()
-        ):
-            res = QMessageBox.question(
-                self,
-                "Yêu cầu Timing Draft",
-                "Chế độ băm theo số câu (Segment-based) cần mốc câu có sẵn từ Timing Draft để Whisper biết vị trí từng câu.\n\n"
-                "Bạn có muốn chuyển sang chế độ 'Timing Draft (VAD Only)' để tạo mốc câu trước không (chỉ mất vài giây)?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes,
-            )
-            if res == QMessageBox.Yes:
-                idx = self.cmb_mode.findData("timing") if hasattr(self.cmb_mode, "findData") else -1
-                if idx >= 0:
-                    self.cmb_mode.setCurrentIndex(idx)
-                    if hasattr(self.spin_batch_val, "setRange"):
-                        self.spin_batch_val.setRange(5, 50)
-                        self.spin_batch_val.setValue(10)
-                        self.spin_batch_val.setSuffix(" segs")
-                    return
-            self.cmb_batch_mode.setCurrentIndex(0)
-            return
         self._sync_batch_spin_limits(reset_default=True)
 
     def _get_timing_segment_counts(self) -> tuple[int, int]:
@@ -1550,7 +1609,10 @@ class SubtitleGenerationPanel(QWidget):
         if not hasattr(self, "cmb_batch_mode") or not hasattr(self, "spin_batch_val"):
             return
         hint_lbl = getattr(self, "lbl_batch_size_hint", None)
+        direct_chk = getattr(self, "chk_direct_segment_asr", None)
         if self.cmb_batch_mode.currentData() == "time":
+            if direct_chk is not None and hasattr(direct_chk, "setVisible"):
+                direct_chk.setVisible(False)
             if hasattr(self.spin_batch_val, "setRange"):
                 self.spin_batch_val.setRange(1, 30)
             if reset_default and hasattr(self.spin_batch_val, "setValue"):
@@ -1559,38 +1621,51 @@ class SubtitleGenerationPanel(QWidget):
                 self.spin_batch_val.setSuffix(" min")
             if hint_lbl is not None:
                 hint_lbl.setText("")
+                hint_lbl.setVisible(False)
             return
 
         if hasattr(self.spin_batch_val, "setSuffix"):
             self.spin_batch_val.setSuffix(" segs")
         if self._is_timing_mode():
+            if direct_chk is not None and hasattr(direct_chk, "setVisible"):
+                direct_chk.setVisible(False)
             if hasattr(self.spin_batch_val, "setRange"):
-                self.spin_batch_val.setRange(5, 50)
+                self.spin_batch_val.setRange(1, 50)
             if reset_default and hasattr(self.spin_batch_val, "setValue"):
                 self.spin_batch_val.setValue(10)
             if hint_lbl is not None:
                 hint_lbl.setText("")
+                hint_lbl.setVisible(False)
             return
 
         total_count, pending_count = self._get_timing_segment_counts()
-        if total_count > 0:
+        has_unfilled_timing = total_count > 0 and pending_count > 0
+        if direct_chk is not None and hasattr(direct_chk, "setVisible"):
+            direct_chk.setVisible(has_unfilled_timing)
+        force_direct = self._is_ctrl_checked(direct_chk, default=False) if has_unfilled_timing else True
+
+        if has_unfilled_timing and not force_direct:
             if hasattr(self.spin_batch_val, "setRange"):
                 self.spin_batch_val.setRange(1, total_count)
             cur_val = self.spin_batch_val.value() if hasattr(self.spin_batch_val, "value") else 5
             if reset_default and hasattr(self.spin_batch_val, "setValue"):
-                target_val = min(5, pending_count if pending_count > 0 else total_count, total_count)
+                target_val = min(5, pending_count, total_count)
                 self.spin_batch_val.setValue(max(1, target_val))
             elif hasattr(self.spin_batch_val, "setValue") and (cur_val > total_count or cur_val < 1):
                 self.spin_batch_val.setValue(max(1, min(cur_val, total_count)))
             if hint_lbl is not None:
                 hint_lbl.setText(f"Tổng {total_count} câu · {pending_count} câu trống")
+                hint_lbl.setVisible(True)
         else:
             if hasattr(self.spin_batch_val, "setRange"):
-                self.spin_batch_val.setRange(5, 50)
+                self.spin_batch_val.setRange(1, 50)
             if reset_default and hasattr(self.spin_batch_val, "setValue"):
-                self.spin_batch_val.setValue(10)
+                self.spin_batch_val.setValue(5)
             if hint_lbl is not None:
-                hint_lbl.setText("")
+                hint_lbl.setText(
+                    f"Gen tiếp sau câu #{total_count}" if total_count > 0 else "Gen thẳng không cần Timing sẵn"
+                )
+                hint_lbl.setVisible(True)
 
     def set_video_duration(self, duration_ms: int):
         self.video_duration_ms = max(0, int(duration_ms or 0))
@@ -1616,7 +1691,7 @@ class SubtitleGenerationPanel(QWidget):
         return self._get_timing_segment_counts()[0] > 0
 
     def refresh_batch_mode_availability(self):
-        """Allow true segment-count batching only when Timing ranges exist; hide otherwise."""
+        """Keep Segment-based (Count) available in both Timing Draft and Full Subtitle (supports direct ASR without pre-existing Timing)."""
         if not hasattr(self, "cmb_batch_mode"):
             return
         seg_idx = -1
@@ -1631,20 +1706,13 @@ class SubtitleGenerationPanel(QWidget):
         )
         if item is None:
             return
-        # Timing Draft is what creates the Timing Artifact, so it must be
-        # allowed to use segment-count batching before an artifact exists.
-        enabled = self._is_timing_mode() or (
-            self._timing_segments_available()
-        )
         if hasattr(item, "setEnabled"):
-            item.setEnabled(enabled)
+            item.setEnabled(True)
         view = getattr(self.cmb_batch_mode, "view", None)
         if callable(view):
             v = view()
             if hasattr(v, "setRowHidden"):
-                v.setRowHidden(seg_idx, not enabled)
-        if not enabled and self.cmb_batch_mode.currentData() == "segments":
-            self.cmb_batch_mode.setCurrentIndex(0)
+                v.setRowHidden(seg_idx, False)
         self._sync_batch_spin_limits(reset_default=False)
 
     def check_resumable_state(self):
@@ -1782,11 +1850,14 @@ class SubtitleGenerationPanel(QWidget):
         hotwords = ""
         ref_story_summary = ""
 
+        preset_key = self.cmb_vad_preset.currentData() if hasattr(self, "cmb_vad_preset") else "standard"
+        is_reverb_preset = preset_key == "cfg9"
         min_sil = self.spin_min_silence.value() if hasattr(self, "spin_min_silence") else self._STANDARD_VAD_PRESET["min_silence"]
         vad_thresh = self.spin_vad_threshold.value() if hasattr(self, "spin_vad_threshold") else self._STANDARD_VAD_PRESET["threshold"]
         vad_pad = self.spin_speech_pad.value() if hasattr(self, "spin_speech_pad") else self._STANDARD_VAD_PRESET["speech_pad"]
         vad_max_sp = self.spin_max_speech.value() if hasattr(self, "spin_max_speech") else self._STANDARD_VAD_PRESET["max_speech"]
         cond_prev = self._is_ctrl_checked(getattr(self, "chk_condition_on_previous_text", None), default=True)
+        moan_filter = self._is_ctrl_checked(getattr(self, "chk_moan_filter", None), default=False)
         return SubtitleGenerationRequest(
             request_id=str(uuid.uuid4()),
             project_id=project.project_id,
@@ -1798,7 +1869,7 @@ class SubtitleGenerationPanel(QWidget):
             use_vad=self._is_ctrl_checked(getattr(self, "chk_vad", None), default=True),
             min_silence_ms=min_sil,
             word_timestamps=self._is_ctrl_checked(getattr(self, "chk_word_timestamps", None), default=False),
-            batch_mode=self.cmb_batch_mode.currentData(),
+            batch_mode=self.cmb_batch_mode.currentData() or "segments",
             batch_size_value=self.spin_batch_val.value(),
             overlap_ms=2000,
             prompt_context=prompt_text,
@@ -1808,12 +1879,18 @@ class SubtitleGenerationPanel(QWidget):
             vad_threshold=vad_thresh,
             vad_speech_pad_ms=vad_pad,
             vad_max_speech_duration_s=vad_max_sp,
-            min_speech_duration_ms=120,
-            speech_filter=True,
+            min_speech_duration_ms=100 if is_reverb_preset else 120,
+            no_speech_threshold=0.80 if is_reverb_preset else None,
+            log_prob_threshold=-1.2 if is_reverb_preset else None,
+            speech_filter=not is_reverb_preset,
+            moan_filter=moan_filter,
             hotwords=hotwords,
             reference_context=ref_story_summary,
             patience=1.5,
             hallucination_silence_threshold=2.5,
+            direct_segment_asr=self._is_ctrl_checked(
+                getattr(self, "chk_direct_segment_asr", None), default=False
+            ),
         )
 
     def start_range_generation(self, start_ms, end_ms, existing_segments):
@@ -1902,6 +1979,8 @@ class SubtitleGenerationPanel(QWidget):
 
     def _set_ui_state_running(self):
         self.btn_rollback.setEnabled(False)
+        if hasattr(self, "btn_clear_history"):
+            self.btn_clear_history.setEnabled(False)
         self.history_list.setEnabled(False)
         for button in (self.btn_rb_10, self.btn_rb_30, self.btn_rb_50, self.btn_rb_60, self.btn_rb_initial):
             button.setEnabled(False)
@@ -1922,7 +2001,7 @@ class SubtitleGenerationPanel(QWidget):
         for ctrl_name in (
             "cmb_vad_preset", "spin_min_silence", "spin_vad_threshold",
             "spin_speech_pad", "spin_max_speech", "chk_condition_on_previous_text",
-            "chk_apply_preset_rescan",
+            "chk_apply_preset_rescan", "chk_moan_filter",
             "chk_music_mode", "btn_download_model", "btn_delete_model",
             "cmb_specialized_model", "btn_download_specialized_model", "btn_delete_specialized_model",
             "cmb_subtitle_source", "btn_add_external_srt", "cmb_range_unit",
@@ -1938,6 +2017,7 @@ class SubtitleGenerationPanel(QWidget):
             timeline.set_generation_busy(True)
         self.btn_cancel.setEnabled(True)
         self.progress_bar.setValue(0)
+        self._cancel_status_auto_clear()
         self.lbl_status.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
 
     def _reset_ui_state(self):
@@ -1959,7 +2039,7 @@ class SubtitleGenerationPanel(QWidget):
         for ctrl_name in (
             "cmb_vad_preset", "spin_min_silence", "spin_vad_threshold",
             "spin_speech_pad", "spin_max_speech", "chk_condition_on_previous_text",
-            "chk_apply_preset_rescan",
+            "chk_apply_preset_rescan", "chk_moan_filter",
             "chk_music_mode", "btn_download_model", "btn_delete_model",
             "cmb_specialized_model", "btn_download_specialized_model", "btn_delete_specialized_model",
             "cmb_subtitle_source", "btn_add_external_srt", "cmb_range_unit",
@@ -1999,7 +2079,8 @@ class SubtitleGenerationPanel(QWidget):
             model_name, profile = self._get_model_vad_profile()
             if fixed_preset is not None:
                 from core.project.model_manager import ModelManager
-                self.chk_vad.setChecked(True)
+                target_use_vad = True if self._is_timing_mode() else bool(fixed_preset.get("use_vad", True))
+                self.chk_vad.setChecked(target_use_vad)
                 self.chk_word_timestamps.setChecked(
                     True if preset == "cfg9" else ModelManager.supports_word_timestamps(model_name)
                 )
@@ -2013,6 +2094,8 @@ class SubtitleGenerationPanel(QWidget):
                     )
                 if hasattr(self, "chk_apply_preset_rescan"):
                     self.chk_apply_preset_rescan.setChecked(True)
+                if hasattr(self, "chk_moan_filter") and "moan_filter" in fixed_preset:
+                    self.chk_moan_filter.setChecked(bool(fixed_preset["moan_filter"]))
             elif preset == "standard":
                 std = profile["standard"]
                 self.spin_min_silence.setValue(int(std["min_silence"]))
@@ -2088,6 +2171,7 @@ class SubtitleGenerationPanel(QWidget):
         max_sp_ui = self.spin_max_speech.value() if hasattr(self, "spin_max_speech") else self._STANDARD_VAD_PRESET["max_speech"]
         apply_rescan_ui = self._is_ctrl_checked(getattr(self, "chk_apply_preset_rescan", None), default=False)
         cond_prev_ui = self._is_ctrl_checked(getattr(self, "chk_condition_on_previous_text", None), default=True)
+        moan_filter_ui = self._is_ctrl_checked(getattr(self, "chk_moan_filter", None), default=False)
 
         if timing is not None and hasattr(timing, "model_size"):
             values = {
@@ -2121,6 +2205,7 @@ class SubtitleGenerationPanel(QWidget):
             values["vad_max_speech_duration_s"] = max_sp_ui
             values["apply_preset_to_rescan"] = apply_rescan_ui
             values["condition_on_previous_text"] = cond_prev_ui
+            values["moan_filter"] = moan_filter_ui
             values["word_timestamps"] = self._is_ctrl_checked(getattr(self, "chk_word_timestamps", None), default=False)
             return values
 
@@ -2140,6 +2225,7 @@ class SubtitleGenerationPanel(QWidget):
             "vad_max_speech_duration_s": max_sp_ui,
             "apply_preset_to_rescan": apply_rescan_ui,
             "condition_on_previous_text": cond_prev_ui,
+            "moan_filter": moan_filter_ui,
             "word_timestamps": self._is_ctrl_checked(getattr(self, "chk_word_timestamps", None), default=False),
         }
         if getattr(self, "cmb_specialized_model", None) is not None:
@@ -2153,6 +2239,55 @@ class SubtitleGenerationPanel(QWidget):
             values["language"] = lang_val
         return values
 
+    DEFAULT_ASR_LANGUAGE = "ja"
+
+    def _get_default_asr_language(self) -> str:
+        try:
+            from core.runtime.settings_utils import load_settings
+            saved = load_settings().get("asr_language")
+            if isinstance(saved, str) and hasattr(self, "cmb_language") and self.cmb_language.findText(saved) >= 0:
+                return saved
+        except Exception:
+            pass
+        return self.DEFAULT_ASR_LANGUAGE
+
+    def _on_language_setting_changed(self, lang_text: str):
+        if getattr(self, "_restoring_timing_settings", False):
+            return
+        if lang_text and hasattr(self, "cmb_language") and self.cmb_language.findText(lang_text) >= 0:
+            try:
+                from core.runtime.settings_utils import load_settings, save_settings
+                settings = load_settings()
+                if settings.get("asr_language") != lang_text:
+                    settings["asr_language"] = lang_text
+                    save_settings(settings)
+            except Exception:
+                pass
+        project_service = getattr(self.generation_service, "project_service", None)
+        project = getattr(project_service, "current_project", None)
+        timing = getattr(getattr(project, "state", None), "timing", None)
+        if timing is not None and hasattr(timing, "language"):
+            new_lang = None if (not lang_text or lang_text == "Auto Detect") else lang_text
+            if timing.language != new_lang:
+                timing.language = new_lang
+                if hasattr(project_service, "mark_dirty"):
+                    project_service.mark_dirty()
+
+    def _on_moan_filter_toggled(self, checked: bool):
+        if getattr(self, "_restoring_timing_settings", False):
+            return
+        enabled = bool(checked)
+        win = self._get_window()
+        if win is not None:
+            vp = getattr(win, "video_player", None)
+            if vp is not None and hasattr(vp, "set_moan_filter_enabled"):
+                vp.set_moan_filter_enabled(enabled)
+            tl = getattr(win, "timeline_widget", None)
+            if tl is not None and hasattr(tl, "set_moan_filter_checked"):
+                tl.set_moan_filter_checked(enabled)
+            if hasattr(win, "_refresh_workspace_model_banner"):
+                win._refresh_workspace_model_banner()
+
     def _on_timing_setting_changed(self, *_args):
         if getattr(self, "_restoring_timing_settings", False):
             return
@@ -2162,19 +2297,49 @@ class SubtitleGenerationPanel(QWidget):
         if timing is None:
             return
         if not self._is_timing_mode():
-            # Vẫn lưu cấu hình preset & rescan & specialized_model vào timing state của project ngay cả ở chế độ Full Subtitle
-            if hasattr(self, "cmb_specialized_model") and hasattr(timing, "specialized_model"):
-                timing.specialized_model = str(self._combo_value(self.cmb_specialized_model) or "")
+            # Lưu đầy đủ cấu hình model, compute, language & VAD vào timing state của project ngay cả ở chế độ Full Subtitle
+            changed = False
+
+            def _set_if_changed(attr: str, val):
+                nonlocal changed
+                if hasattr(timing, attr) and getattr(timing, attr) != val:
+                    setattr(timing, attr, val)
+                    changed = True
+
+            model_val = self._combo_value(getattr(self, "cmb_model", None))
+            if model_val:
+                _set_if_changed("model_size", str(model_val))
+            if hasattr(self, "cmb_specialized_model"):
+                _set_if_changed("specialized_model", str(self._combo_value(self.cmb_specialized_model) or ""))
+            compute_val = self._combo_value(getattr(self, "cmb_compute", None))
+            if compute_val:
+                _set_if_changed("compute_type", str(compute_val))
+            if hasattr(self, "cmb_language"):
+                lang_text = self.cmb_language.currentText()
+                lang_val = None if (not lang_text or lang_text == "Auto Detect") else lang_text
+                _set_if_changed("language", lang_val)
+            if hasattr(self, "chk_vad"):
+                _set_if_changed("use_vad", self._is_ctrl_checked(self.chk_vad, default=True))
             if hasattr(self, "cmb_vad_preset"):
-                timing.vad_preset = self.cmb_vad_preset.currentData()
-                timing.min_silence_ms = self.spin_min_silence.value()
-                timing.vad_threshold = self.spin_vad_threshold.value()
-                timing.vad_speech_pad_ms = self.spin_speech_pad.value()
-                timing.vad_max_speech_duration_s = self.spin_max_speech.value()
-                timing.apply_preset_to_rescan = self._is_ctrl_checked(getattr(self, "chk_apply_preset_rescan", None), default=False)
+                _set_if_changed("vad_preset", self.cmb_vad_preset.currentData())
+                _set_if_changed("min_silence_ms", self.spin_min_silence.value())
+                _set_if_changed("vad_threshold", self.spin_vad_threshold.value())
+                _set_if_changed("vad_speech_pad_ms", self.spin_speech_pad.value())
+                _set_if_changed("vad_max_speech_duration_s", self.spin_max_speech.value())
+                _set_if_changed(
+                    "apply_preset_to_rescan",
+                    self._is_ctrl_checked(getattr(self, "chk_apply_preset_rescan", None), default=False),
+                )
                 timing._has_explicit_apply_preset_to_rescan = True
-                if hasattr(self, "chk_condition_on_previous_text") and hasattr(timing, "condition_on_previous_text"):
-                    timing.condition_on_previous_text = self._is_ctrl_checked(self.chk_condition_on_previous_text, default=True)
+                if hasattr(self, "chk_condition_on_previous_text"):
+                    _set_if_changed(
+                        "condition_on_previous_text",
+                        self._is_ctrl_checked(self.chk_condition_on_previous_text, default=True),
+                    )
+            if hasattr(self, "chk_moan_filter"):
+                _set_if_changed("moan_filter", self._is_ctrl_checked(self.chk_moan_filter, default=False))
+            if changed and hasattr(project_service, "mark_dirty"):
+                project_service.mark_dirty()
             return
         values = self._timing_settings()
         lang_text = self.cmb_language.currentText() if hasattr(self, "cmb_language") else ""
@@ -2196,6 +2361,7 @@ class SubtitleGenerationPanel(QWidget):
                 "vad_max_speech_duration_s": self.spin_max_speech.value() if hasattr(self, "spin_max_speech") else 30.0,
                 "apply_preset_to_rescan": self._is_ctrl_checked(getattr(self, "chk_apply_preset_rescan", None), default=False),
                 "condition_on_previous_text": self._is_ctrl_checked(getattr(self, "chk_condition_on_previous_text", None), default=True),
+                "moan_filter": self._is_ctrl_checked(getattr(self, "chk_moan_filter", None), default=False),
             }
         )
         for name, value in values.items():
@@ -2255,7 +2421,7 @@ class SubtitleGenerationPanel(QWidget):
             if hasattr(self, "chk_music_mode") and hasattr(timing, "music_mode"):
                 self.chk_music_mode.setChecked(timing.music_mode)
             if hasattr(self, "cmb_language") and hasattr(timing, "language"):
-                lang_target = timing.language or "Auto Detect"
+                lang_target = timing.language or self._get_default_asr_language()
                 lang_idx = self.cmb_language.findText(lang_target)
                 if lang_idx >= 0:
                     self.cmb_language.setCurrentIndex(lang_idx)
@@ -2279,6 +2445,8 @@ class SubtitleGenerationPanel(QWidget):
             if fixed_for_saved is not None:
                 from core.project.model_manager import ModelManager
                 eff_model = self._get_effective_model_size()
+                if hasattr(self, "chk_vad") and "use_vad" in fixed_for_saved and not self._is_timing_mode():
+                    self.chk_vad.setChecked(bool(fixed_for_saved["use_vad"]))
                 if hasattr(self, "chk_word_timestamps"):
                     self.chk_word_timestamps.setChecked(
                         True if saved_preset == "cfg9" else ModelManager.supports_word_timestamps(eff_model)
@@ -2327,15 +2495,25 @@ class SubtitleGenerationPanel(QWidget):
                 self.chk_apply_preset_rescan.setChecked(apply_rescan_val)
             if hasattr(self, "chk_condition_on_previous_text"):
                 default_cond = "kotoba" not in self._get_effective_model_size().lower()
-                if saved_preset == "live_action":
+                if saved_preset in ("live_action", "cfg9"):
                     default_cond = False
                 self.chk_condition_on_previous_text.setChecked(
                     bool(getattr(timing, "condition_on_previous_text", default_cond))
                 )
+            saved_moan_filter = bool(getattr(timing, "moan_filter", False))
+            if hasattr(self, "chk_moan_filter"):
+                self.chk_moan_filter.setChecked(saved_moan_filter)
             self._on_mode_changed()
-            win = self.window()
-            if hasattr(win, "_refresh_workspace_model_banner"):
-                win._refresh_workspace_model_banner()
+            win = self._get_window()
+            if win is not None:
+                vp = getattr(win, "video_player", None)
+                if vp is not None and hasattr(vp, "set_moan_filter_enabled"):
+                    vp.set_moan_filter_enabled(saved_moan_filter)
+                tl = getattr(win, "timeline_widget", None)
+                if tl is not None and hasattr(tl, "set_moan_filter_checked"):
+                    tl.set_moan_filter_checked(saved_moan_filter)
+                if hasattr(win, "_refresh_workspace_model_banner"):
+                    win._refresh_workspace_model_banner()
         finally:
             self._restoring_timing_settings = False
 
@@ -2452,7 +2630,24 @@ class SubtitleGenerationPanel(QWidget):
     def refresh_history_ui(self):
         self.refresh_history()
 
+    def _cancel_status_auto_clear(self):
+        timer = getattr(self, "_status_clear_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+
+    def _schedule_status_auto_clear(self, delay_ms: int = 4000):
+        timer = getattr(self, "_status_clear_timer", None)
+        if timer is not None:
+            timer.start(max(0, int(delay_ms)))
+
+    def _clear_transient_status(self):
+        if self._is_any_service_running():
+            return
+        self.lbl_status.setText("")
+        self.lbl_status.setStyleSheet(f"background: transparent; color: {Theme.TEXT_PRIMARY};")
+
     def _on_error(self, error_message: str):
+        self._cancel_status_auto_clear()
         self.lbl_status.setText(f"Error: {error_message}")
         self.lbl_status.setStyleSheet(f"color: {Theme.DANGER};")
         QMessageBox.critical(self, "Generation Error", error_message)
@@ -2475,15 +2670,16 @@ class SubtitleGenerationPanel(QWidget):
             self.lbl_status.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
             self.progress_bar.setValue(0)
             self.progress_bar.setFormat("0%")
+            self._schedule_status_auto_clear(4000)
         else:
             self.lbl_status.setStyleSheet(f"color: {Theme.SUCCESS};")
             self.progress_bar.setValue(100)
-            # Tự động trả thanh tiến trình về 0 sau 800ms khi hoàn tất
-            from PySide6.QtCore import QTimer
+            # Tự động trả thanh tiến trình về 0 sau 800ms và ẩn dòng trạng thái hoàn tất sau 4 giây
             def _reset_done():
                 self.progress_bar.setValue(0)
                 self.progress_bar.setFormat("0%")
             QTimer.singleShot(800, _reset_done)
+            self._schedule_status_auto_clear(4000)
         self._reset_ui_state()
 
     # --- PHASE 3: RANGE & HISTORY LOGIC ---
@@ -2524,7 +2720,7 @@ class SubtitleGenerationPanel(QWidget):
 
     def _show_range_input_error(self, widget, message):
         help_text = f"{message}\n\nCách nhập đúng: {self._range_input_help()}"
-        widget.setStyleSheet("border: 1px solid #ff5252;")
+        widget.setStyleSheet(f"border: 1.5px solid {Theme.DANGER};")
         widget.setToolTip(help_text)
         widget.setFocus()
         QToolTip.showText(
@@ -2733,10 +2929,47 @@ class SubtitleGenerationPanel(QWidget):
         get_rollback = getattr(self.generation_service, "get_rollback_checkpoint", None)
         for count, button in ((10, self.btn_rb_10), (30, self.btn_rb_30), (50, self.btn_rb_50), (60, self.btn_rb_60), (0, self.btn_rb_initial)):
             button.setEnabled(not running and get_rollback is not None and get_rollback(target_count=count) is not None)
+        if hasattr(self, "btn_clear_history"):
+            clear_fn = getattr(self.generation_service, "clear_history", None)
+            self.btn_clear_history.setEnabled(
+                not running and callable(clear_fn) and self.history_list.count() > 0
+            )
         self._on_history_selection_changed()
             
     def _on_history_selection_changed(self):
         self.btn_rollback.setEnabled(self.btn_generate.isEnabled() and bool(self.history_list.selectedItems()))
+
+    def _on_clear_history_clicked(self):
+        count = self.history_list.count()
+        clear_fn = getattr(self.generation_service, "clear_history", None)
+        if count <= 0 or not callable(clear_fn) or not self.btn_generate.isEnabled():
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Xóa Generation History",
+            f"Bạn có chắc chắn muốn xóa toàn bộ {count} mốc lịch sử tạo phụ đề không?\n\n"
+            "Phụ đề hiện tại trong bảng vẫn được giữ nguyên, nhưng bạn sẽ không thể Rollback về các mốc cũ nữa.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        try:
+            removed = clear_fn()
+        except Exception as exc:
+            QMessageBox.warning(self, "Lỗi xóa lịch sử", f"Không thể xóa lịch sử tạo phụ đề: {exc}")
+            return
+
+        self.refresh_history()
+        win = self._get_window()
+        if win is not None and removed > 0:
+            try:
+                from ui.toast import Toast
+                Toast.show_success(win, f"Đã xóa {removed} mốc Generation History.")
+            except Exception:
+                pass
 
     def _on_rollback_clicked(self):
         selected = self.history_list.selectedItems()
@@ -2802,6 +3035,10 @@ class SubtitleGenerationPanel(QWidget):
                 queue_mgr.set_srt_for_video(target_item, saved_path)
 
         self.refresh_history()
+        if hasattr(win, "_last_generated_segment_ids"):
+            win._last_generated_segment_ids = []
+        if hasattr(win, "_sync_translation_batch_ui"):
+            win._sync_translation_batch_ui()
         return True
 
     def _invalidate_stale_timing_checkpoint(self, project_service) -> None:
@@ -2860,6 +3097,8 @@ class SubtitleGenerationPanel(QWidget):
             
             # Lưu snapshot cho nguồn hiện tại trước khi chuyển sang nguồn mới (BUG-DATA-002)
             win = self.window()
+            if hasattr(win, "_flush_review_session_before_transition"):
+                win._flush_review_session_before_transition(reason="track_import")
             sub_editor = getattr(win, "sub_editor", None)
             current_segments = list(getattr(sub_editor, "all_segments", []))
             current_source_id = getattr(project.state, "active_subtitle_source_id", "default")
@@ -2892,6 +3131,8 @@ class SubtitleGenerationPanel(QWidget):
             # Refresh UI
             self._replace_editor_segments(segments)
             self.check_resumable_state()
+            if hasattr(win, "_load_or_reset_review_state_for_project"):
+                win._load_or_reset_review_state_for_project(force_reload=True)
                 
         except Exception as e:
             QMessageBox.critical(self, "Lỗi import", f"Không thể đọc file SRT:\n{e}")
@@ -2909,6 +3150,8 @@ class SubtitleGenerationPanel(QWidget):
 
         import copy
         win = self.window()
+        if hasattr(win, "_flush_review_session_before_transition"):
+            win._flush_review_session_before_transition(reason="track_switch")
         sub_editor = getattr(win, "sub_editor", None)
         current_segments = list(getattr(sub_editor, "all_segments", []))
         if not hasattr(project.state, "subtitle_source_segments") or not isinstance(project.state.subtitle_source_segments, dict):
@@ -2948,3 +3191,5 @@ class SubtitleGenerationPanel(QWidget):
         self._invalidate_stale_timing_checkpoint(project_service)
         self._replace_editor_segments(target_segments or [])
         self.check_resumable_state()
+        if hasattr(win, "_load_or_reset_review_state_for_project"):
+            win._load_or_reset_review_state_for_project(force_reload=True)

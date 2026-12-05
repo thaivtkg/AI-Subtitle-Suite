@@ -70,6 +70,7 @@ def _vars() -> dict:
         "BORDER_MUTED": ColorToken.BORDER_MUTED,
         "PRIMARY": ColorToken.PRIMARY,
         "PRIMARY_HOVER": ColorToken.PRIMARY_HOVER,
+        "PRIMARY_PRESSED": ColorToken.PRIMARY_PRESSED,
         "PRIMARY_PINK": ColorToken.PRIMARY_PINK,
         "PRIMARY_GREEN": ColorToken.PRIMARY_GREEN,
         "PRIMARY_GRADIENT": ColorToken.PRIMARY_GRADIENT,
@@ -103,7 +104,10 @@ def _vars() -> dict:
         "SIDEBAR_WIDTH": f"{SizeToken.SIDEBAR_WIDTH}px",
         "TOPBAR_HEIGHT": f"{SizeToken.TOPBAR_HEIGHT}px",
         "FONT_FAMILY": TypographyToken.FONT_FAMILY,
+        "FONT_DISPLAY": TypographyToken.FONT_DISPLAY,
+        "FONT_MONO": TypographyToken.FONT_MONO,
         "FONT_CAPTION": f"{TypographyToken.CAPTION}px",
+        "FONT_MONO_SIZE": f"{TypographyToken.MONO}px",
         "FONT_BODY": f"{TypographyToken.BODY}px",
         "FONT_SECTION_TITLE": f"{TypographyToken.SECTION_TITLE}px",
         "FONT_PAGE_TITLE": f"{TypographyToken.PAGE_TITLE}px",
@@ -221,15 +225,21 @@ QDockWidget::title {
 
 /* Window frame panels */
 #SidebarFrame {
-    background-color: $GLASS_SURFACE;
-    border-right: 1px solid $GLASS_EDGE;
+    background-color: $SURFACE;
+    border-right: 1px solid $BORDER;
     border-top: none;
     border-bottom: none;
     border-left: none;
     border-radius: 0px;
 }
 
-#TopbarFrame, #RightArea {
+#TopbarFrame {
+    background-color: $SURFACE;
+    border: none;
+    border-bottom: 1px solid $BORDER;
+}
+
+#RightArea {
     background-color: $BG_APP;
     border: none;
 }
@@ -244,15 +254,24 @@ QDockWidget::title {
    4. TYPOGRAPHY & LABELS
    ========================================================== */
 QLabel[class="PageTitle"] {
+    font-family: $FONT_DISPLAY;
     font-size: $FONT_PAGE_TITLE;
     font-weight: 600;
-    color: #FFFFFF;
+    color: $TEXT_PRIMARY;
 }
 
 QLabel[class="SectionTitle"] {
+    font-family: $FONT_DISPLAY;
     font-size: $FONT_SECTION_TITLE;
     font-weight: 600;
     color: $TEXT_PRIMARY;
+}
+
+QLabel[class="Mono"],
+QLineEdit[class="Mono"],
+QPushButton[class="Mono"] {
+    font-family: $FONT_MONO;
+    font-size: $FONT_MONO_SIZE;
 }
 
 QLabel[class="Caption"] {
@@ -386,7 +405,7 @@ QPushButton[variant="primary"],
 QPushButton[variant="pill"] {
     background-color: $PRIMARY;
     color: #FFFFFF;
-    border: none;
+    border: 1px solid transparent;
     font-weight: 600;
 }
 
@@ -394,6 +413,18 @@ QPushButton#btn_primary:hover,
 QPushButton[variant="primary"]:hover,
 QPushButton[variant="pill"]:hover {
     background-color: $PRIMARY_HOVER;
+}
+
+QPushButton#btn_primary:pressed,
+QPushButton[variant="primary"]:pressed,
+QPushButton[variant="pill"]:pressed {
+    background-color: $PRIMARY_PRESSED;
+}
+
+QPushButton#btn_primary:focus,
+QPushButton[variant="primary"]:focus,
+QPushButton[variant="pill"]:focus {
+    border: 1px solid $ACCENT;
 }
 
 QPushButton#btn_primary:disabled,
@@ -411,7 +442,7 @@ QPushButton[variant="pill"] {
 QPushButton#btn_secondary,
 QPushButton[variant="secondary"] {
     background-color: $SURFACE_ELEVATED;
-    border: 1px solid $BORDER;
+    border: 1px solid $BORDER_MUTED;
 }
 
 QPushButton#btn_secondary:hover,
@@ -430,7 +461,7 @@ QPushButton[variant="success"] {
 QPushButton[variant="warning"],
 QPushButton#btn_warning {
     background-color: $WARNING;
-    color: #0D111A;
+    color: $BG_APP;
     font-weight: 700;
     border: none;
 }
@@ -559,8 +590,8 @@ QPushButton[variant="nav-item"]:pressed {
 }
 
 QPushButton[variant="nav-item"][active="true"] {
-    background-color: rgba(99, 102, 241, 0.20);
-    border: 1px solid rgba(99, 102, 241, 0.45);
+    background-color: $SELECTED_SURFACE;
+    border: 1px solid rgba(56, 189, 248, 0.45);
     color: $ACCENT;
     font-weight: 600;
 }
@@ -572,7 +603,7 @@ QPushButton[variant="nav-item"]:focus {
 /* Dropdown Menus (Project & Tools Menu in Topbar) */
 QMenu {
     background-color: $SURFACE;
-    border: 1px solid $BORDER;
+    border: 1px solid $BORDER_MUTED;
     border-radius: $RADIUS_CONTROL;
     padding: $SPACE_XS;
     color: $TEXT_PRIMARY;
@@ -582,6 +613,7 @@ QMenu::item {
     background: transparent;
     padding: 6px $SPACE_MD;
     margin: 1px 4px;
+    border: 1px solid transparent;
     border-radius: $RADIUS_INNER;
     color: $TEXT_PRIMARY;
     font-size: $FONT_BODY;
@@ -605,7 +637,7 @@ QMenu::separator {
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
     background-color: $SURFACE_ELEVATED;
     color: $TEXT_PRIMARY;
-    border: 1px solid $BORDER;
+    border: 1px solid $BORDER_MUTED;
     border-radius: $RADIUS_CONTROL;
     padding: 5px $SPACE_SM;
     min-height: 20px;
@@ -615,7 +647,7 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
 QTextEdit, QPlainTextEdit {
     background-color: $SURFACE_ELEVATED;
     color: $TEXT_PRIMARY;
-    border: 1px solid $BORDER;
+    border: 1px solid $BORDER_MUTED;
     border-radius: $RADIUS_CONTROL;
     padding: 4px $SPACE_SM;
     selection-background-color: $PRIMARY;
@@ -623,8 +655,8 @@ QTextEdit, QPlainTextEdit {
 
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus,
 QTextEdit:focus, QPlainTextEdit:focus {
-    border-color: $ACCENT;
-    background-color: $SURFACE_SOFT;
+    border: 1.5px solid $ACCENT;
+    background-color: $SURFACE_ELEVATED;
 }
 
 QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
@@ -639,7 +671,8 @@ QSpinBox, QDoubleSpinBox {
     padding-right: 28px;
 }
 
-QSpinBox QLineEdit, QDoubleSpinBox QLineEdit {
+QSpinBox QLineEdit, QDoubleSpinBox QLineEdit,
+QSpinBox QLineEdit:focus, QDoubleSpinBox QLineEdit:focus {
     background: transparent;
     border: none;
     padding: 0px;
@@ -665,7 +698,7 @@ QComboBox::down-arrow {
 
 QComboBox QAbstractItemView {
     background-color: $SURFACE_ELEVATED;
-    border: 1px solid $BORDER;
+    border: 1px solid $BORDER_MUTED;
     border-radius: $RADIUS_CONTROL;
     padding: $SPACE_XS;
     outline: 0px;
@@ -688,9 +721,9 @@ QComboBox QAbstractItemView::item:hover {
 
 QComboBox QAbstractItemView::item:selected {
     background-color: $SURFACE_SOFT;
-    border: 1px solid $BORDER;
+    border: 1px solid $BORDER_MUTED;
     border-radius: $RADIUS_INNER;
-    color: #FFFFFF;
+    color: $TEXT_PRIMARY;
     font-weight: 600;
 }
 
@@ -705,7 +738,7 @@ QCheckBox, QRadioButton {
 QCheckBox::indicator, QRadioButton::indicator {
     width: 16px;
     height: 16px;
-    border: 1px solid $BORDER;
+    border: 1px solid $BORDER_MUTED;
     background-color: $SURFACE_ELEVATED;
 }
 
@@ -725,6 +758,15 @@ QCheckBox::indicator:checked {
     background-color: $ACCENT;
     border-color: $ACCENT;
     image: url($CHECK_ICON_URL);
+}
+
+QRadioButton::indicator:checked {
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 $ACCENT, stop:0.46 $ACCENT,
+        stop:0.54 $SURFACE_ELEVATED, stop:1 $SURFACE_ELEVATED
+    );
+    border: 1.5px solid $ACCENT;
 }
 
 QCheckBox[settingsCheckbox="true"]:disabled {
@@ -777,6 +819,7 @@ QListWidget, QListView {
 QListWidget::item, QListView::item {
     padding: $SPACE_SM $SPACE_MD;
     margin-bottom: $SPACE_XS;
+    border: 1px solid transparent;
     border-radius: $RADIUS_CONTROL;
     color: $TEXT_SECONDARY;
 }
@@ -789,8 +832,8 @@ QListWidget::item:hover:!selected, QListView::item:hover:!selected {
 
 QListWidget::item:selected, QListView::item:selected {
     background-color: $SELECTED_SURFACE;
-    border: 1px solid rgba(99, 102, 241, 0.40);
-    color: #FFFFFF;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: $TEXT_PRIMARY;
     font-weight: 600;
 }
 
@@ -799,8 +842,8 @@ QTableWidget, QTableView {
     color: $TEXT_PRIMARY;
     border: none;
     gridline-color: $BORDER;
-    selection-background-color: rgba(99, 102, 241, 0.40);
-    selection-color: #FFFFFF;
+    selection-background-color: #1A313E;
+    selection-color: $TEXT_PRIMARY;
     outline: none;
 }
 
@@ -810,18 +853,20 @@ QTableWidget::item, QTableView::item {
     padding: 4px 8px;
 }
 
+/* Opaque alpha-blended Sky Cyan tint (#38BDF8 @ 16%/11% over $SURFACE #14161B)
+   prevents Qt Windows 11 native QStyle from painting per-cell vertical indicator bars */
 QTableWidget::item:selected, QTableView::item:selected {
-    background-color: rgba(99, 102, 241, 0.40);
-    color: #FFFFFF;
+    background-color: #1A313E;
+    color: $TEXT_PRIMARY;
 }
 
 QTableWidget::item:selected:!active, QTableView::item:selected:!active {
-    background-color: rgba(99, 102, 241, 0.28);
-    color: #FFFFFF;
+    background-color: #182833;
+    color: $TEXT_PRIMARY;
 }
 
-QTableWidget::item:hover, QTableView::item:hover {
-    background-color: rgba(255, 255, 255, 0.05);
+QTableWidget::item:hover:!selected, QTableView::item:hover:!selected {
+    background-color: $SURFACE_ELEVATED;
 }
 
 QHeaderView::section {
@@ -977,7 +1022,7 @@ def draw_spotlight(
         return
     pos = filter_obj.hover_pos
     if color is None:
-        color = QColor(99, 102, 241, 35)
+        color = QColor(56, 189, 248, 25)
     gradient = QRadialGradient(QPointF(pos), radius)
     gradient.setColorAt(0.0, color)
     gradient.setColorAt(1.0, QColor(0, 0, 0, 0))
@@ -992,7 +1037,7 @@ class GlobalSpotlightOverlay(QWidget):
     """Lớp phủ toàn cục tạo hiệu ứng đèn rọi Spotlight Chuột 60 FPS (FR-03).
     - Xuyên thấu sự kiện chuột 100% (WA_TransparentForMouseEvents = True)
     - Throttling 60 FPS (delta >= 16ms)
-    - Quầng sáng Sapphire (#38BDF8) bán kính radius=120px
+    - Quầng sáng Sky Cyan (#38BDF8) bán kính radius=120px
     """
     def __init__(self, parent: QWidget = None):
         super().__init__(parent)
@@ -1006,7 +1051,7 @@ class GlobalSpotlightOverlay(QWidget):
         self.last_update_ms = 0
         self.cursor_pos: QPoint | None = None
         self.radius = 120
-        self.spotlight_color = QColor(99, 102, 241, 20)
+        self.spotlight_color = QColor(56, 189, 248, 25)
         self.is_active = False
 
     def update_cursor_pos(self, pos: QPoint | None):
@@ -1032,7 +1077,7 @@ class GlobalSpotlightOverlay(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         gradient = QRadialGradient(QPointF(self.cursor_pos), float(self.radius))
         gradient.setColorAt(0.0, self.spotlight_color)
-        gradient.setColorAt(1.0, QColor(99, 102, 241, 0))
+        gradient.setColorAt(1.0, QColor(56, 189, 248, 0))
         painter.setBrush(gradient)
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(self.cursor_pos, self.radius, self.radius)

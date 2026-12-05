@@ -1,5 +1,20 @@
+import hashlib
 import re
-import uuid
+
+
+def _stable_srt_segment_id(
+    start_ms: int,
+    end_ms: int,
+    text: str,
+    seen_counts: dict[tuple[int, int, str], int],
+) -> str:
+    """Deterministic 32-hex ID so reloading the same SRT preserves Review QC bindings."""
+    norm_text = " ".join(str(text or "").strip().split())
+    key = (int(start_ms), int(end_ms), norm_text)
+    occ = seen_counts.get(key, 0)
+    seen_counts[key] = occ + 1
+    payload = f"srt|{key[0]}|{key[1]}|{key[2]}|{occ}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:32]
 
 
 def _to_ms(value):
@@ -23,17 +38,21 @@ def parse_srt_content(content: str) -> list[dict]:
         r"([\s\S]*?)(?=(?:\n+[ \t]*(?:\d+[ \t]*\n)?[ \t]*(?:(?:\d+:)?\d{1,2}:\d{2}[,.]\d{1,3})[ \t]*-->)|\Z)"
     )
     matches = list(pattern.finditer(normalized))
+    seen_counts: dict[tuple[int, int, str], int] = {}
     if matches:
         segments = []
         for match in matches:
             _, ts, txt = match.groups()
             start, end = (part.strip() for part in ts.split("-->", 1))
+            start_ms = _to_ms(start)
+            end_ms = _to_ms(end)
+            clean_text = txt.strip()
             segments.append({
-                "id": uuid.uuid4().hex,
+                "id": _stable_srt_segment_id(start_ms, end_ms, clean_text, seen_counts),
                 "stt": str(len(segments) + 1),
-                "start": _to_ms(start),
-                "end": _to_ms(end),
-                "text": txt.strip(),
+                "start": start_ms,
+                "end": end_ms,
+                "text": clean_text,
                 "status": "draft",
                 "metadata": {"type": "normal"},
             })
@@ -53,12 +72,15 @@ def parse_srt_content(content: str) -> list[dict]:
         else:
             continue
         start, end = (part.strip() for part in ts_line.split("-->", 1))
+        start_ms = _to_ms(start)
+        end_ms = _to_ms(end)
+        clean_text = "\n".join(text_lines).strip()
         segments.append({
-            "id": uuid.uuid4().hex,
+            "id": _stable_srt_segment_id(start_ms, end_ms, clean_text, seen_counts),
             "stt": str(len(segments) + 1),
-            "start": _to_ms(start),
-            "end": _to_ms(end),
-            "text": "\n".join(text_lines).strip(),
+            "start": start_ms,
+            "end": end_ms,
+            "text": clean_text,
             "status": "draft",
             "metadata": {"type": "normal"},
         })

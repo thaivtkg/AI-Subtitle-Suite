@@ -25,12 +25,17 @@ class EditTimingCommand(SubtitleCommand):
 
     @staticmethod
     def _to_ms(val):
-        if isinstance(val, (int, float)):
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
             return int(val)
+        if isinstance(val, str):
+            txt = val.strip()
+            if txt.isdigit():
+                return int(txt)
         try:
-            h_m_s, ms = str(val).split(",")
+            normalized = str(val).strip().replace(".", ",")
+            h_m_s, ms = normalized.split(",")
             h, m, s = h_m_s.split(":")
-            return int(h) * 3600000 + int(m) * 60000 + int(s) * 1000 + int(ms)
+            return int(h) * 3600000 + int(m) * 60000 + int(s) * 1000 + int(ms.ljust(3, "0"))
         except Exception:
             return 0
 

@@ -44,6 +44,8 @@ class TimelineController(QObject):
             self.ui.container.track.action_delete_requested.connect(self._on_track_action_delete_requested)
         if hasattr(self.ui, "snap_overlap_requested"):
             self.ui.snap_overlap_requested.connect(self.snap_overlap)
+        if hasattr(self.ui, "snap_edge_to_playhead_requested"):
+            self.ui.snap_edge_to_playhead_requested.connect(self.snap_edge_to_playhead)
         self.ui.generation_range_selected.connect(self._clear_selection)
         if hasattr(self.ui, "gap_selected"):
             self.ui.gap_selected.connect(self._on_gap_selected)
@@ -257,7 +259,9 @@ class TimelineController(QObject):
                     if event.modifiers() & Qt.AltModifier:
                         target_ms = self._x_to_ms(event.pos().x())
                         if hasattr(self.ui, "jog_engine") and self.ui.jog_engine:
-                            self.ui.jog_engine.play_slice(target_ms, 40)
+                            import time
+                            self._last_jog_play_time = time.monotonic()
+                            self.ui.jog_engine.play_slice(target_ms, 60)
                     self._do_seek(event.pos().x(), event.modifiers())
                     return True 
         elif event.type() == QEvent.MouseMove and (event.buttons() & Qt.LeftButton):
@@ -268,7 +272,11 @@ class TimelineController(QObject):
                 if event.modifiers() & Qt.AltModifier:
                     target_ms = self._x_to_ms(event.pos().x())
                     if hasattr(self.ui, "jog_engine") and self.ui.jog_engine:
-                        self.ui.jog_engine.play_slice(target_ms, 40)
+                        import time
+                        now_mono = time.monotonic()
+                        if now_mono - getattr(self, "_last_jog_play_time", 0.0) >= 0.04:
+                            self._last_jog_play_time = now_mono
+                            self.ui.jog_engine.play_slice(target_ms, 60)
                 import time
                 now = time.time()
                 if hasattr(self, "_last_scrub_seek_time") and (now - self._last_scrub_seek_time) < 0.05:
@@ -481,6 +489,27 @@ class TimelineController(QObject):
         finally:
             self.state_manager.transition_to(TimelineState.IDLE)
 
+    def snap_edge_to_playhead(self, segment_id: str, edge: str, playhead_ms: int) -> bool:
+        """Kéo mép trái (start) hoặc mép phải (end) của câu đang chọn tới đúng mốc playhead_ms (hỗ trợ Undo/Redo)."""
+        seg = self.data_provider.get_segment(segment_id)
+        if seg is None:
+            return False
+        target_ms = max(0, int(playhead_ms))
+        if edge == "start":
+            delta_ms = target_ms - int(seg.start_ms)
+            mode = EditMode.RESIZE_LEFT
+        elif edge == "end":
+            delta_ms = target_ms - int(seg.end_ms)
+            mode = EditMode.RESIZE_RIGHT
+        else:
+            return False
+        if delta_ms == 0:
+            return False
+        self.handle_edit_commit(segment_id, mode, delta_ms)
+        if hasattr(self.ui, "refresh_segment_focus"):
+            self.ui.refresh_segment_focus()
+        return True
+
     def handle_undo(self):
         if not self.state_manager.can_transition(TimelineState.COMMITTING):
             return
@@ -535,7 +564,8 @@ class TimelineController(QObject):
     def _refresh_ui(self):
         # 1. ĐỒNG BỘ DATA & SẮP XẾP TRƯỚC
         self.data_provider.sync_back_to_editor()
-        
+        prev_track_ids = set(getattr(self.ui.container.track, "selected_ids", set()) or set())
+
         # 2. ĐẨY LÊN TIMELINE VIEW SAU (Lúc này danh sách đã được sắp xếp chuẩn 100%)
         self.ui.load_project_data(self.data_provider.get_duration_ms(), self.data_provider.get_all_segments())
         if self.selection_controller:
@@ -544,6 +574,12 @@ class TimelineController(QObject):
                 self.selection_controller.clear_selection()
             else:
                 self.sync_selection(self.selection_controller.selected_index, segment_id)
+        elif prev_track_ids:
+            surviving = {sid for sid in prev_track_ids if self.data_provider.get_segment(sid) is not None}
+            if surviving:
+                self.ui.container.track.set_selection(surviving)
+                if hasattr(self.ui, "refresh_segment_focus"):
+                    self.ui.refresh_segment_focus()
         
         # 3. VẼ LẠI TABLE BÊN DƯỚI
         main_window = self.ui.window()

@@ -51,7 +51,7 @@ class HardwareChecker:
             import subprocess
             result = subprocess.run(
                 ['nvidia-smi', '--query-gpu=memory.used,memory.total', '--format=csv,noheader,nounits'],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=2,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
             )
             if result.returncode == 0:

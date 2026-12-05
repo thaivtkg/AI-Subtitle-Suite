@@ -29,9 +29,11 @@ class TimingRunRequest:
     min_speech_duration_ms: Optional[int] = None
     start_segment_index: int = 1
     speech_filter: bool = False
+    moan_filter: bool = False
     initial_prompt: str = ""
     hotwords: str = ""
     patience: Optional[float] = None
     hallucination_silence_threshold: Optional[float] = None
     tail_pad_ms: int = 0
     condition_on_previous_text: bool = True
+    include_text: bool = False

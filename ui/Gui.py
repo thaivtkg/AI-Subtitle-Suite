@@ -7,6 +7,7 @@ import threading
 import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import (
@@ -58,6 +59,10 @@ from core.project.artifact_store import ArtifactStore
 from core.app_context import StartupContext
 from core.debug_logging import DebugConfig, debug_log
 from core.media.media_import_service import MediaImportService
+from core.media.batch_cleanup_helper import (
+    collect_batch_companion_files,
+    move_files_to_recycle_bin,
+)
 from core.project.source_fingerprint import generate_source_info
 from core.queue_manager import QueueManager
 from core.project.atomic_snapshot_store import AtomicSnapshotStore
@@ -79,7 +84,6 @@ from core.asr.subtitle_generation_request import (
     SubtitleGenerationRequest,
 )
 from core.asr.timing_batch_service import TimingBatchService
-from core.guidance.help_center_controller import HelpCenterController
 from core.guidance.catalog import TourCatalog
 from core.guidance.environment import TourEnvironment
 from core.guidance.progress_store import TourProgressStore
@@ -97,7 +101,17 @@ from ui.pages.dashboard_page import DashboardPage
 from ui.activity_log import ActivityLogView
 from ui.pages.draft_center_page import DraftCenterPage
 from ui.pages.export_center_page import ExportCenterPage
-from ui.pages.help_center_page import HelpCenterPage
+from ui.pages.subtitle_review_page import SubtitleReviewPage
+from core.media.playback_coordinator import PlaybackMode, SharedPlaybackCoordinator
+from core.review.playlist_controller import ReviewPlaylistController
+from core.review.review_state import (
+    ReviewActivation,
+    ReviewSessionState,
+    ReviewStateStore,
+    compute_segment_audio_hash,
+    compute_segment_content_hash,
+    compute_segment_visual_hash,
+)
 from ui.guidance.first_run_banner import FirstRunBanner
 from ui.guidance.first_run_controller import FirstRunController
 from ui.guidance.shortcut_provider import RuntimeShortcutProvider
@@ -207,12 +221,12 @@ class DrawerSurface(QWidget):
         except Exception:
             pass
             
-        # Draw tint: Studio Slate charcoal
-        painter.fillPath(path, QColor(15, 23, 42, 240))
+        # Draw tint: Obsidian Pro DAW neutral charcoal
+        painter.fillPath(path, QColor(20, 22, 27, 245))
         
-        # Draw 1px hairline border
+        # Draw 1px hairline border (#343A49)
         painter.setClipping(False)
-        pen = QPen(QColor(51, 65, 85, 200))
+        pen = QPen(QColor(52, 58, 73, 220))
         pen.setWidth(1)
         painter.setPen(pen)
         painter.drawPath(path)
@@ -270,6 +284,10 @@ class MainWindow(QMainWindow):
         self._batch_scan_worker = None
         self._audio_export_worker = None
         self._last_audio_export_dir = ""
+        self._pending_batch_cleanup_jobs: list[dict] = []
+        self._batch_cleanup_timer = QTimer(self)
+        self._batch_cleanup_timer.setInterval(1000)
+        self._batch_cleanup_timer.timeout.connect(self._on_batch_cleanup_tick)
 
         # Lắng nghe Signal vẽ sóng âm từ luồng phụ gửi lên
         self.waveform_ready_signal.connect(self._on_waveform_ready_slot)
@@ -279,6 +297,12 @@ class MainWindow(QMainWindow):
         self.artifact_store = ArtifactStore()
         self.undo_manager = undo_manager or GlobalUndoManager(self)
         self.global_undo_manager = self.undo_manager
+        if hasattr(self.undo_manager, "undo_stack") and hasattr(
+            self.undo_manager.undo_stack, "indexChanged"
+        ):
+            self.undo_manager.undo_stack.indexChanged.connect(
+                self._on_undo_index_changed_for_cleanup
+            )
         self.revision_tracker = revision_tracker or RevisionTracker(self.undo_manager, self)
         self.project_service = project_service or ProjectService(self.artifact_store)
         if project_service is not None:
@@ -417,7 +441,7 @@ class MainWindow(QMainWindow):
         logo_lbl = QLabel()
         logo_lbl.setAlignment(Qt.AlignCenter)
         logo_lbl.setFixedSize(48, 36)
-        logo_lbl.setPixmap(get_icon("waveform", "#818CF8", 20).pixmap(20, 20))
+        logo_lbl.setPixmap(get_icon("waveform", Theme.CYAN, 20).pixmap(20, 20))
         logo_lbl.setProperty("class", "Accent")
         sidebar_layout.addWidget(logo_lbl, alignment=Qt.AlignHCenter)
         sidebar_layout.addSpacing(6)
@@ -471,34 +495,38 @@ class MainWindow(QMainWindow):
         self.btn_project_menu = QPushButton("Dự án")
         self.btn_project_menu.setObjectName("btn_project_menu")
         self.btn_project_menu.setFixedHeight(28)
-        self.btn_project_menu.setIcon(get_icon("folder", "#94A3B8", 16))
+        self.btn_project_menu.setIcon(get_icon("folder", Theme.TEXT_SECONDARY, 16))
         self.btn_project_menu.setIconSize(QSize(16, 16))
         self.btn_project_menu.setProperty("variant", "secondary")
         self.btn_project_menu.setCursor(Qt.PointingHandCursor)
         project_menu = QMenu(self.btn_project_menu)
         project_menu.setObjectName("ProjectMenu")
         act_new_proj = project_menu.addAction("Tạo dự án mới", self.action_new_project)
-        act_new_proj.setIcon(get_icon("file-plus", "#94A3B8", 16))
+        act_new_proj.setIcon(get_icon("file-plus", Theme.TEXT_SECONDARY, 16))
         self.action_quick_folder_project = project_menu.addAction("Tạo dự án từ thư mục...", self._action_quick_folder_project)
-        self.action_quick_folder_project.setIcon(get_icon("folder-plus", "#94A3B8", 16))
+        self.action_quick_folder_project.setIcon(get_icon("folder-plus", Theme.TEXT_SECONDARY, 16))
         act_open_proj = project_menu.addAction("Mở dự án...", self.action_open_project)
-        act_open_proj.setIcon(get_icon("folder-open", "#94A3B8", 16))
+        act_open_proj.setIcon(get_icon("folder-open", Theme.TEXT_SECONDARY, 16))
         self.menu_recent = project_menu.addMenu("Mở dự án gần đây")
-        self.menu_recent.setIcon(get_icon("history", "#94A3B8", 16))
+        self.menu_recent.setIcon(get_icon("history", Theme.TEXT_SECONDARY, 16))
         act_save_proj = project_menu.addAction("Lưu dự án", self.action_save_project)
-        act_save_proj.setIcon(get_icon("save", "#94A3B8", 16))
+        act_save_proj.setIcon(get_icon("save", Theme.TEXT_SECONDARY, 16))
         self.action_relink_video = project_menu.addAction("Đổi / Định vị lại video dự án...", self._action_relink_video)
-        self.action_relink_video.setIcon(get_icon("refresh", "#94A3B8", 16))
+        self.action_relink_video.setIcon(get_icon("refresh", Theme.TEXT_SECONDARY, 16))
         self.action_relink_video.setToolTip(
             "Thay thế hoặc định vị lại file video cho dự án đang mở (dùng khi video bị hỏng/corrupted hoặc đổi sang bản khác)"
         )
+        self.action_manage_drafts = project_menu.addAction(
+            "Quản lý Draft...", lambda: self.switch_page(4)
+        )
+        self.action_manage_drafts.setIcon(get_icon("archive", Theme.TEXT_SECONDARY, 16))
         project_menu.addSeparator()
         act_url = project_menu.addAction("Nhập từ URL...", self._on_new_from_url)
-        act_url.setIcon(get_icon("globe", "#94A3B8", 16))
+        act_url.setIcon(get_icon("globe", Theme.TEXT_SECONDARY, 16))
         act_q_url = project_menu.addAction("Thêm URL vào hàng đợi...", self._on_add_url_to_queue)
-        act_q_url.setIcon(get_icon("plus", "#94A3B8", 16))
+        act_q_url.setIcon(get_icon("plus", Theme.TEXT_SECONDARY, 16))
         act_clr_q = project_menu.addAction("Xóa danh sách hàng đợi", self.clear_files)
-        act_clr_q.setIcon(get_icon("trash", "#94A3B8", 16))
+        act_clr_q.setIcon(get_icon("trash", Theme.TEXT_SECONDARY, 16))
         project_menu.aboutToShow.connect(self._refresh_recent_projects_menu)
         self.btn_project_menu.setMenu(project_menu)
         topbar_layout.addWidget(self.btn_project_menu)
@@ -507,26 +535,31 @@ class MainWindow(QMainWindow):
         self.btn_tools_menu = QPushButton("Công cụ")
         self.btn_tools_menu.setObjectName("btn_tools_menu")
         self.btn_tools_menu.setFixedHeight(28)
-        self.btn_tools_menu.setIcon(get_icon("tools", "#94A3B8", 16))
+        self.btn_tools_menu.setIcon(get_icon("tools", Theme.TEXT_SECONDARY, 16))
         self.btn_tools_menu.setIconSize(QSize(16, 16))
         self.btn_tools_menu.setProperty("variant", "secondary")
         self.btn_tools_menu.setCursor(Qt.PointingHandCursor)
         tools_menu = QMenu(self.btn_tools_menu)
         tools_menu.setObjectName("ToolsMenu")
         act_mm = tools_menu.addAction("Model Manager", self.action_open_model_manager)
-        act_mm.setIcon(get_icon("box", "#94A3B8", 16))
+        act_mm.setIcon(get_icon("box", Theme.TEXT_SECONDARY, 16))
+        tools_menu.addSeparator()
+        act_ts = tools_menu.addAction("Đồng bộ Timing... (Ctrl+Shift+T)", self._action_open_timing_sync_dialog)
+        act_ts.setIcon(get_icon("sliders", Theme.TEXT_SECONDARY, 16))
+        act_rp = tools_menu.addAction("Dịch từ câu đang chọn → Kim (Ctrl+Shift+J)", self._action_ripple_shift_to_playhead)
+        act_rp.setIcon(get_icon("play", Theme.TEXT_SECONDARY, 16))
         tools_menu.addSeparator()
         act_rc = tools_menu.addAction("Recovery Center", self.open_recovery_center)
-        act_rc.setIcon(get_icon("shield", "#94A3B8", 16))
+        act_rc.setIcon(get_icon("shield", Theme.TEXT_SECONDARY, 16))
         act_hk = tools_menu.addAction("Bảng phím tắt (F1)", self.action_show_hotkeys)
-        act_hk.setIcon(get_icon("keyboard", "#94A3B8", 16))
+        act_hk.setIcon(get_icon("keyboard", Theme.TEXT_SECONDARY, 16))
         self.btn_tools_menu.setMenu(tools_menu)
         topbar_layout.addWidget(self.btn_tools_menu)
 
         self.btn_hotkeys = QPushButton("Phím tắt")
         self.btn_hotkeys.setObjectName("btn_hotkeys")
         self.btn_hotkeys.setFixedHeight(28)
-        self.btn_hotkeys.setIcon(get_icon("keyboard", "#94A3B8", 16))
+        self.btn_hotkeys.setIcon(get_icon("keyboard", Theme.TEXT_SECONDARY, 16))
         self.btn_hotkeys.setIconSize(QSize(16, 16))
         self.btn_hotkeys.setProperty("variant", "secondary")
         self.btn_hotkeys.setCursor(Qt.PointingHandCursor)
@@ -537,24 +570,26 @@ class MainWindow(QMainWindow):
         self.btn_ai_drawer = QPushButton("Bảng Tạo Sub", self)
         self.btn_ai_drawer.setObjectName("btn_ai_drawer")
         self.btn_ai_drawer.setFixedHeight(28)
-        self.btn_ai_drawer.setIcon(get_icon("sparkles", "#94A3B8", 15))
+        self.btn_ai_drawer.setIcon(get_icon("sparkles", "#FFFFFF", 15))
         self.btn_ai_drawer.setIconSize(QSize(15, 15))
         self.btn_ai_drawer.setCursor(Qt.PointingHandCursor)
         self.btn_ai_drawer.setToolTip("Mở/Đóng Bảng Tạo Phụ Đề & Cấu Hình ASR/VAD")
-        self.btn_ai_drawer.setStyleSheet("""
-            QPushButton#btn_ai_drawer {
-                background: #1E293B;
-                color: #F1F5F9;
-                font-weight: 500;
+        self.btn_ai_drawer.setStyleSheet(f"""
+            QPushButton#btn_ai_drawer {{
+                background: {Theme.PRIMARY_PURPLE};
+                color: #FFFFFF;
+                font-weight: 600;
                 font-size: 11px;
                 border-radius: 8px;
                 padding: 0 10px;
-                border: 1px solid #334155;
-            }
-            QPushButton#btn_ai_drawer:hover {
-                background: #334155;
-                border-color: #475569;
-            }
+                border: none;
+            }}
+            QPushButton#btn_ai_drawer:hover {{
+                background: {Theme.PRIMARY_HOVER};
+            }}
+            QPushButton#btn_ai_drawer:pressed {{
+                background: {Theme.PRIMARY_PRESSED};
+            }}
         """)
         self.btn_ai_drawer.clicked.connect(self._toggle_ai_drawer)
         topbar_layout.addWidget(self.btn_ai_drawer)
@@ -562,7 +597,7 @@ class MainWindow(QMainWindow):
         # Direct Recovery Center Button (Preserves test_UI10 contract)
         self.btn_recovery_center = QPushButton("Recovery Center", self)
         self.btn_recovery_center.setObjectName("btn_recovery_center")
-        self.btn_recovery_center.setIcon(get_icon("shield", "#94A3B8", 16))
+        self.btn_recovery_center.setIcon(get_icon("shield", Theme.TEXT_SECONDARY, 16))
         self.btn_recovery_center.clicked.connect(self.open_recovery_center)
         self.btn_recovery_center.hide()
 
@@ -576,20 +611,21 @@ class MainWindow(QMainWindow):
         self.btn_workspace_model_banner.setObjectName("btn_workspace_model_banner")
         self.btn_workspace_model_banner.setFixedHeight(26)
         self.btn_workspace_model_banner.setCursor(Qt.PointingHandCursor)
-        self.btn_workspace_model_banner.setStyleSheet("""
-            QPushButton#btn_workspace_model_banner {
-                background: rgba(56, 189, 248, 0.12);
-                color: #E0F2FE;
+        self.btn_workspace_model_banner.setStyleSheet(f"""
+            QPushButton#btn_workspace_model_banner {{
+                background: {Theme.SURFACE_ELEVATED};
+                color: {Theme.CYAN};
                 border: 1px solid rgba(56, 189, 248, 0.35);
-                border-radius: 8px;
+                border-radius: 6px;
                 padding: 0 10px;
                 font-size: 11px;
                 font-weight: 600;
-            }
-            QPushButton#btn_workspace_model_banner:hover {
-                background: rgba(56, 189, 248, 0.22);
-                border-color: rgba(56, 189, 248, 0.65);
-            }
+            }}
+            QPushButton#btn_workspace_model_banner:hover {{
+                background: rgba(56, 189, 248, 0.14);
+                border-color: {Theme.CYAN};
+                color: {Theme.TEXT_PRIMARY};
+            }}
         """)
         self.btn_workspace_model_banner.clicked.connect(self._open_model_config_dialog)
         self.btn_workspace_model_banner.hide()
@@ -599,20 +635,20 @@ class MainWindow(QMainWindow):
         self.btn_workspace_vad_banner.setObjectName("btn_workspace_vad_banner")
         self.btn_workspace_vad_banner.setFixedHeight(26)
         self.btn_workspace_vad_banner.setCursor(Qt.PointingHandCursor)
-        self.btn_workspace_vad_banner.setStyleSheet("""
-            QPushButton#btn_workspace_vad_banner {
-                background: rgba(129, 140, 248, 0.12);
-                color: #E0E7FF;
-                border: 1px solid rgba(129, 140, 248, 0.35);
-                border-radius: 8px;
+        self.btn_workspace_vad_banner.setStyleSheet(f"""
+            QPushButton#btn_workspace_vad_banner {{
+                background: {Theme.SURFACE_ELEVATED};
+                color: {Theme.TEXT_PRIMARY};
+                border: 1px solid {Theme.BORDER_MUTED};
+                border-radius: 6px;
                 padding: 0 10px;
                 font-size: 11px;
                 font-weight: 600;
-            }
-            QPushButton#btn_workspace_vad_banner:hover {
-                background: rgba(129, 140, 248, 0.22);
-                border-color: rgba(129, 140, 248, 0.65);
-            }
+            }}
+            QPushButton#btn_workspace_vad_banner:hover {{
+                background: {Theme.SURFACE_SOFT};
+                border-color: {Theme.CYAN};
+            }}
         """)
         self.btn_workspace_vad_banner.clicked.connect(self._open_asr_vad_config_dialog)
         self.btn_workspace_vad_banner.hide()
@@ -636,15 +672,6 @@ class MainWindow(QMainWindow):
         window_controls_layout.setContentsMargins(0, 0, 0, 0)
         window_controls_layout.setSpacing(4)
 
-        self.btn_theme = QPushButton()
-        self.btn_theme.setIcon(get_icon("sliders", "#94A3B8", 16))
-        self.btn_theme.setIconSize(QSize(16, 16))
-        self.btn_theme.setToolTip("Đổi Theme (Zen / Studio Slate)")
-        self.btn_theme.setFixedSize(32, 28)
-        self.btn_theme.setProperty("variant", "window")
-        self.btn_theme.clicked.connect(self.toggle_theme)
-        window_controls_layout.addWidget(self.btn_theme)
-
         self.btn_minimize = QPushButton("—")
         self.btn_minimize.setToolTip("Thu nhỏ cửa sổ")
         self.btn_minimize.setFixedSize(32, 28)
@@ -666,7 +693,7 @@ class MainWindow(QMainWindow):
         self.btn_close.clicked.connect(self.close)
         window_controls_layout.addWidget(self.btn_close)
 
-        window_controls.setFixedWidth(144)
+        window_controls.setFixedWidth(108)
         topbar_layout.addWidget(window_controls)
         right_layout.addWidget(topbar)
 
@@ -729,21 +756,75 @@ class MainWindow(QMainWindow):
         self._saved_splitter_sizes = None
         self.video_player.pip_requested.connect(self.toggle_pip_video)
         self.pip_window.dock_requested.connect(self.dock_pip_video)
-        self.pip_window.play_pause_requested.connect(self.video_player.toggle_playback)
-        self.pip_window.seek_requested.connect(self.video_player.set_position)
+        self.pip_window.play_pause_requested.connect(self._on_pip_play_pause_requested)
+        self.pip_window.seek_requested.connect(self._on_pip_seek_requested)
 
         if hasattr(self.video_player, "video_item") and hasattr(self.video_player.video_item, "videoSink"):
             sink = self.video_player.video_item.videoSink()
             if sink:
-                sink.videoFrameChanged.connect(self.pip_window.set_video_frame)
+                sink.videoFrameChanged.connect(self._on_pip_video_frame_changed)
 
         if hasattr(self.video_player, "player"):
-            self.video_player.player.positionChanged.connect(self.pip_window.set_position)
-            self.video_player.player.durationChanged.connect(self.pip_window.set_duration)
-            self.video_player.player.playingChanged.connect(self.pip_window.set_playing)
+            self.video_player.player.positionChanged.connect(
+                lambda pos: self.pip_window.set_position(pos) if self._is_pip_sync_active() else None
+            )
+            self.video_player.player.durationChanged.connect(
+                lambda dur: self.pip_window.set_duration(dur) if self._is_pip_sync_active() else None
+            )
+            self.video_player.player.playingChanged.connect(
+                lambda playing: self.pip_window.set_playing(playing) if self._is_pip_sync_active() else None
+            )
         
+        self.workspace_player_host = QWidget()
+        self.workspace_player_host.setObjectName("workspace_player_host")
+        ws_host_layout = QVBoxLayout(self.workspace_player_host)
+        ws_host_layout.setContentsMargins(0, 0, 0, 0)
+        ws_host_layout.setSpacing(0)
+        ws_host_layout.addWidget(self.video_stack)
+
+        self.workspace_review_lock_placeholder = QFrame()
+        self.workspace_review_lock_placeholder.setObjectName("workspace_review_lock_placeholder")
+        self.workspace_review_lock_placeholder.setStyleSheet(
+            f"QFrame#workspace_review_lock_placeholder {{ background-color: #0B0D12; "
+            f"border: 1px solid {Theme.BORDER}; border-radius: 8px; }}"
+        )
+        lock_layout = QVBoxLayout(self.workspace_review_lock_placeholder)
+        lock_layout.setContentsMargins(20, 20, 20, 20)
+        lock_layout.setSpacing(12)
+        lock_layout.addStretch()
+        self.lbl_ws_review_lock_msg = QLabel("Video đang được sử dụng tại Rà soát phụ đề")
+        self.lbl_ws_review_lock_msg.setObjectName("lbl_workspace_review_lock")
+        self.lbl_ws_review_lock_msg.setWordWrap(True)
+        self.lbl_ws_review_lock_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_ws_review_lock_msg.setStyleSheet(
+            "color: #F8FAFC; font-size: 13px; font-weight: 600; background: transparent; border: none;"
+        )
+        lock_layout.addWidget(self.lbl_ws_review_lock_msg)
+
+        lock_btn_row = QHBoxLayout()
+        lock_btn_row.setSpacing(8)
+        lock_btn_row.addStretch()
+        self.btn_ws_return_review = QPushButton("Quay lại rà soát")
+        self.btn_ws_return_review.setObjectName("btn_ws_return_review")
+        self.btn_ws_return_review.setProperty("variant", "primary")
+        self.btn_ws_return_review.clicked.connect(lambda: self.switch_page(10, animate=False))
+        lock_btn_row.addWidget(self.btn_ws_return_review)
+
+        self.btn_ws_reclaim_player = QPushButton("Kết thúc rà soát && nhận lại player")
+        self.btn_ws_reclaim_player.setObjectName("btn_ws_reclaim_player")
+        self.btn_ws_reclaim_player.setProperty("variant", "secondary")
+        self.btn_ws_reclaim_player.clicked.connect(
+            lambda: self._end_review_session_and_release_player(return_to_workspace=True)
+        )
+        lock_btn_row.addWidget(self.btn_ws_reclaim_player)
+        lock_btn_row.addStretch()
+        lock_layout.addLayout(lock_btn_row)
+        lock_layout.addStretch()
+        self.workspace_review_lock_placeholder.hide()
+        ws_host_layout.addWidget(self.workspace_review_lock_placeholder)
+
         self.top_horizontal_splitter.addWidget(self.sub_editor)
-        self.top_horizontal_splitter.addWidget(self.video_stack)
+        self.top_horizontal_splitter.addWidget(self.workspace_player_host)
         self.top_horizontal_splitter.setStretchFactor(0, 6) # Subtitle Editor (60%)
         self.top_horizontal_splitter.setStretchFactor(1, 4) # Video Player (40%)
         
@@ -752,12 +833,17 @@ class MainWindow(QMainWindow):
         self.top_horizontal_splitter.setCollapsible(0, False)
         self.top_horizontal_splitter.setCollapsible(1, False)
 
-        self.sub_editor.seek_requested.connect(self.video_player.set_position)
-        self.video_player.sub_controller.subtitle_cleared.connect(self.sub_editor.clear_highlight)
+        self.sub_editor.seek_requested.connect(self._on_workspace_editor_seek_requested)
+        if hasattr(self.sub_editor, "send_to_review_requested"):
+            self.sub_editor.send_to_review_requested.connect(self._on_send_to_review_requested)
+        if hasattr(self.sub_editor, "mark_review_approved_requested"):
+            self.sub_editor.mark_review_approved_requested.connect(self._on_workspace_mark_approved_requested)
+        self.video_player.sub_controller.subtitle_cleared.connect(self._on_workspace_subtitle_cleared)
         self.video_player.sub_controller.subtitle_changed.connect(
             self._on_playback_subtitle_changed
         )
         self.sub_editor.live_edit_applied.connect(self.video_player.sub_controller.update_live_data)
+        self.sub_editor.live_edit_applied.connect(self._on_review_live_segments_changed)
         
         self.sub_editor.segment_scan_requested.connect(self._on_segment_scan_requested)
         if hasattr(self.sub_editor, "force_asr_scan_requested"):
@@ -792,6 +878,9 @@ class MainWindow(QMainWindow):
         )
         self.timing_service.progress_signal.connect(self._on_timing_progress)
         self.timing_service.log_signal.connect(self._on_timing_log)
+        self.timing_service.segment_streamed_signal.connect(
+            lambda seg: self._on_live_segment_streamed(seg, is_timing=True)
+        )
         self.timing_service.batch_completed_signal.connect(
             self._on_timing_batch_completed
         )
@@ -827,6 +916,7 @@ class MainWindow(QMainWindow):
             getattr(getattr(self.generation_panel, "spin_max_speech", None), "valueChanged", None),
             getattr(getattr(self.generation_panel, "chk_condition_on_previous_text", None), "toggled", None),
             getattr(getattr(self.generation_panel, "chk_apply_preset_rescan", None), "toggled", None),
+            getattr(getattr(self.generation_panel, "chk_moan_filter", None), "toggled", None),
         ):
             if _sig is not None:
                 _sig.connect(lambda *_: self._refresh_workspace_model_banner())
@@ -851,38 +941,38 @@ class MainWindow(QMainWindow):
         nav_list.horizontalScrollBar().setDisabled(True)
         nav_list.verticalScrollBar().setDisabled(True)
         nav_list.setIconSize(QSize(16, 16))
-        nav_list.setStyleSheet("""
-            QListWidget#NavRail {
+        nav_list.setStyleSheet(f"""
+            QListWidget#NavRail {{
                 background: transparent;
                 border: none;
-                border-right: 1px solid #334155;
+                border-right: 1px solid {Theme.BORDER};
                 outline: none;
                 padding: 4px;
-            }
-            QListWidget#NavRail:focus {
+            }}
+            QListWidget#NavRail:focus {{
                 outline: none;
-            }
-            QListWidget#NavRail::item {
+            }}
+            QListWidget#NavRail::item {{
                 height: 44px;
-                color: #94A3B8;
+                color: {Theme.TEXT_SECONDARY};
                 padding: 0px 8px;
                 margin: 2px 0px;
                 border: none;
                 outline: none;
                 border-radius: 6px;
                 font-size: 12px;
-            }
-            QListWidget#NavRail::item:selected {
-                color: #F8FAFC;
-                background: #1E293B;
-                border-left: 3px solid #4F46E5;
+            }}
+            QListWidget#NavRail::item:selected {{
+                color: {Theme.TEXT_PRIMARY};
+                background: rgba(56, 189, 248, 0.14);
+                border-left: 3px solid {Theme.CYAN};
                 outline: none;
-            }
-            QListWidget#NavRail::item:hover {
-                color: #CBD5E1;
-                background: rgba(30, 41, 59, 0.5);
+            }}
+            QListWidget#NavRail::item:hover {{
+                color: {Theme.TEXT_PRIMARY};
+                background: {Theme.SURFACE_ELEVATED};
                 border: none;
-            }
+            }}
         """)
 
         # Keep navigation tabs and the action footer in separate layout regions.
@@ -911,7 +1001,7 @@ class MainWindow(QMainWindow):
             dock_tabs.addWidget(widget)
             item = QListWidgetItem(title)
             if icon_name:
-                item.setIcon(get_icon(icon_name, "#94A3B8", 16))
+                item.setIcon(get_icon(icon_name, Theme.TEXT_SECONDARY, 16))
             item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             nav_list.addItem(item)
             widget._nav_item = item
@@ -925,6 +1015,12 @@ class MainWindow(QMainWindow):
         from ui.quality_inspector_panel import QualityInspectorPanel
         self.quality_inspector_panel = QualityInspectorPanel(self)
         self.quality_inspector_panel.jump_requested.connect(self.sub_editor.select_segment)
+        self.quality_inspector_panel.export_warnings_requested.connect(
+            self._on_export_quality_warnings_requested
+        )
+        self.quality_inspector_panel.fix_small_gaps_requested.connect(
+            self._on_fix_quality_small_gaps_requested
+        )
         self.quality_inspector_panel.set_segments(self.sub_editor.all_segments)
         self.sub_editor.live_edit_applied.connect(
             lambda _segments: self.quality_inspector_panel.mark_segments_stale(self.sub_editor.all_segments)
@@ -948,6 +1044,8 @@ class MainWindow(QMainWindow):
         self._dock_tab_liquid = None
         self.inspector_panel.preview_toggled.connect(self._on_preview_toggled)
         self.inspector_panel.style_changed.connect(self._on_subtitle_style_changed)
+        self.inspector_panel.preset_changed.connect(self._on_inspector_preset_changed)
+        self.inspector_panel.presets_configured.connect(self._on_style_presets_configured)
         self.video_player.subtitle_placement_committed.connect(
             self._on_subtitle_placement_committed
         )
@@ -994,6 +1092,22 @@ class MainWindow(QMainWindow):
         self.timeline_widget.export_audio_requested.connect(
             self._on_export_segment_audio_requested
         )
+        self.timeline_widget.export_gap_audio_requested.connect(
+            self._on_export_inter_segment_gap_audio_requested
+        )
+        self.timeline_widget.moan_filter_toggled.connect(
+            self._on_timeline_moan_filter_toggled
+        )
+        self.timeline_widget.playhead_ms_provider = self._get_current_playhead_ms
+        self.timeline_widget.pause_playback_requested.connect(
+            self._on_timeline_pause_playback_requested
+        )
+        init_moan = (
+            bool(self.generation_panel.chk_moan_filter.isChecked())
+            if hasattr(self, "generation_panel") and hasattr(self.generation_panel, "chk_moan_filter")
+            else False
+        )
+        self.timeline_widget.set_moan_filter_checked(init_moan)
         self.timeline_widget.setMinimumHeight(190)
 
         # Timeline Toolbar & Container
@@ -1013,7 +1127,7 @@ class MainWindow(QMainWindow):
         """)
         tl_tb_layout = QHBoxLayout(timeline_toolbar)
         tl_tb_layout.setContentsMargins(8, 0, 8, 0)
-        tl_tb_layout.setSpacing(6)
+        tl_tb_layout.setSpacing(4)
         tl_tb_layout.setAlignment(Qt.AlignVCenter)
 
         def _make_toolbar_vsep():
@@ -1060,35 +1174,35 @@ class MainWindow(QMainWindow):
         zoom_layout.addWidget(self.btn_zoom_in)
         tl_tb_layout.addWidget(zoom_group, alignment=Qt.AlignVCenter)
 
-        tl_tb_layout.addWidget(_make_toolbar_vsep(), alignment=Qt.AlignVCenter)
+        self._tl_sep_nudge = _make_toolbar_vsep()
+        self._tl_sep_nudge.hide()
+        tl_tb_layout.addWidget(self._tl_sep_nudge, alignment=Qt.AlignVCenter)
 
-        # Timing Nudge Controls
+        # Timing Nudge Controls (chỉ hiện khi đang chọn ít nhất 1 câu phụ đề)
         nudge_group = QWidget()
+        nudge_group.setObjectName("timeline_nudge_group")
         nudge_group.setFixedHeight(28)
         nudge_layout = QHBoxLayout(nudge_group)
         nudge_layout.setContentsMargins(0, 0, 0, 0)
         nudge_layout.setAlignment(Qt.AlignVCenter)
-        nudge_layout.setSpacing(4)
-
-        lbl_nudge = QLabel("Chỉnh timing:")
-        lbl_nudge.setStyleSheet(f"color: {Theme.TEXT_MUTED}; font-size: 11px;")
-        nudge_layout.addWidget(lbl_nudge, alignment=Qt.AlignVCenter)
+        nudge_layout.setSpacing(3)
 
         self.nudge_target_combo = QComboBox()
         self.nudge_target_combo.setObjectName("NudgeTargetCombo")
         self.nudge_target_combo.setFixedHeight(28)
-        self.nudge_target_combo.setFixedWidth(85)
+        self.nudge_target_combo.setMinimumWidth(90)
+        self.nudge_target_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.nudge_target_combo.setStyleSheet(f"""
             QComboBox#NudgeTargetCombo {{
                 height: 26px;
                 min-height: 26px;
                 max-height: 26px;
-                padding: 0px 20px 0px 8px;
+                padding: 0px 4px 0px 7px;
                 font-size: 11px;
                 font-weight: 600;
                 border-radius: 8px;
                 background-color: {Theme.SURFACE_ELEVATED};
-                border: 1px solid {Theme.BORDER};
+                border: 1px solid {Theme.BORDER_MUTED};
                 color: {Theme.TEXT_PRIMARY};
             }}
             QComboBox#NudgeTargetCombo:hover {{
@@ -1096,7 +1210,7 @@ class MainWindow(QMainWindow):
                 background-color: {Theme.SURFACE_SOFT};
             }}
             QComboBox#NudgeTargetCombo::drop-down {{
-                subcontrol-origin: padding;
+                subcontrol-origin: border;
                 subcontrol-position: center right;
                 width: 18px;
                 border: none;
@@ -1114,11 +1228,12 @@ class MainWindow(QMainWindow):
                 min-height: 26px;
                 max-height: 26px;
                 padding: 0px 4px;
+                font-family: {Theme.FONT_MONO};
                 font-size: 11px;
                 font-weight: 600;
                 border-radius: 6px;
                 background-color: {Theme.SURFACE_ELEVATED};
-                border: 1px solid {Theme.BORDER};
+                border: 1px solid {Theme.BORDER_MUTED};
                 color: {Theme.TEXT_PRIMARY};
             }}
             QPushButton.nudge_btn:hover {{
@@ -1137,7 +1252,7 @@ class MainWindow(QMainWindow):
             btn.setProperty("class", "nudge_btn")
             btn.setStyleSheet(nudge_btn_style)
             btn.setFixedHeight(28)
-            btn.setFixedWidth(46)
+            btn.setFixedWidth(56 if "ms" in text else 38)
             btn.setToolTip(tip)
             btn.clicked.connect(
                 lambda checked=False, d=delta: self.sub_editor.nudge_selected_segment(
@@ -1146,7 +1261,7 @@ class MainWindow(QMainWindow):
             )
             nudge_layout.addWidget(btn, alignment=Qt.AlignVCenter)
 
-        self.chk_ripple = QCheckBox("Ripple Shift")
+        self.chk_ripple = QCheckBox("Ripple")
         self.chk_ripple.setObjectName("chk_ripple")
         self.chk_ripple.setChecked(True)
         self.chk_ripple.setStyleSheet(f"""
@@ -1160,10 +1275,40 @@ class MainWindow(QMainWindow):
                 color: {Theme.TEXT_PRIMARY};
             }}
         """)
-        self.chk_ripple.setToolTip("Khi bật, việc tăng/giảm thời gian của phụ đề sẽ tự động cuốn (dịch chuyển) toàn bộ các phụ đề phía sau để giữ nguyên khoảng cách.")
+        self.chk_ripple.setToolTip("Ripple Shift: Khi bật, việc tăng/giảm thời gian của phụ đề sẽ tự động cuốn (dịch chuyển) toàn bộ các phụ đề phía sau để giữ nguyên khoảng cách.")
         self.chk_ripple.toggled.connect(lambda checked: setattr(self.sub_editor, "ripple_shift_enabled", checked))
         nudge_layout.addWidget(self.chk_ripple, alignment=Qt.AlignVCenter)
 
+        self.btn_ripple_to_playhead = QPushButton("Dịch → Kim")
+        self.btn_ripple_to_playhead.setObjectName("btn_ripple_to_playhead")
+        self.btn_ripple_to_playhead.setFixedHeight(28)
+        self.btn_ripple_to_playhead.setCursor(Qt.PointingHandCursor)
+        self.btn_ripple_to_playhead.setStyleSheet(f"""
+            QPushButton {{
+                min-height: 26px;
+                max-height: 28px;
+                padding: 0px 8px;
+                font-size: 11px;
+                font-weight: 600;
+                border-radius: 6px;
+                background-color: {Theme.SURFACE_ELEVATED};
+                border: 1px solid {Theme.BORDER_MUTED};
+                color: {Theme.TEXT_PRIMARY};
+            }}
+            QPushButton:hover {{
+                border-color: {Theme.CYAN};
+                background-color: {Theme.SURFACE_SOFT};
+                color: #FFFFFF;
+            }}
+        """)
+        self.btn_ripple_to_playhead.setToolTip(
+            "Dịch dây chuyền (Ripple) câu đang chọn và toàn bộ các câu phía sau tới đúng vị trí Kim Playhead (Ctrl+Shift+J)"
+        )
+        self.btn_ripple_to_playhead.clicked.connect(self._action_ripple_shift_to_playhead)
+        nudge_layout.addWidget(self.btn_ripple_to_playhead, alignment=Qt.AlignVCenter)
+
+        self._tl_nudge_group = nudge_group
+        self._tl_nudge_group.hide()
         tl_tb_layout.addWidget(nudge_group, alignment=Qt.AlignVCenter)
 
         tl_tb_layout.addWidget(_make_toolbar_vsep(), alignment=Qt.AlignVCenter)
@@ -1171,28 +1316,30 @@ class MainWindow(QMainWindow):
         self.btn_add_manual_timing = QPushButton("Thêm Timing")
         self.btn_add_manual_timing.setObjectName("btn_add_manual_timing")
         self.btn_add_manual_timing.setFixedHeight(28)
-        self.btn_add_manual_timing.setIcon(get_icon("plus", "#818CF8", 15))
-        self.btn_add_manual_timing.setIconSize(QSize(15, 15))
+        self.btn_add_manual_timing.setIcon(get_icon("plus", Theme.CYAN, 14))
+        self.btn_add_manual_timing.setIconSize(QSize(14, 14))
         self.btn_add_manual_timing.setToolTip(
             "Tạo câu phụ đề thủ công tại Kim thời gian (Phím Insert) hoặc từ khoảng trống đang chọn. Dùng phím [ và ] khi phát video để đánh dấu mốc đầu/cuối."
         )
         self.btn_add_manual_timing.setStyleSheet(f"""
             QPushButton {{
+                min-height: 26px;
+                max-height: 28px;
                 background-color: {Theme.SURFACE_ELEVATED};
-                border: 1px solid {Theme.BORDER};
+                border: 1px solid {Theme.BORDER_MUTED};
                 border-radius: 6px;
-                padding: 0px 10px;
+                padding: 0px 8px;
                 font-size: 11px;
                 font-weight: 500;
-                color: #F1F5F9;
+                color: {Theme.TEXT_PRIMARY};
             }}
             QPushButton:hover {{
-                border-color: #4F46E5;
+                border-color: {Theme.CYAN};
                 background-color: {Theme.SURFACE_SOFT};
                 color: #FFFFFF;
             }}
             QPushButton:disabled {{
-                color: {Theme.TEXT_MUTED};
+                color: {Theme.TEXT_DISABLED};
                 border-color: {Theme.BORDER};
                 background-color: transparent;
             }}
@@ -1200,31 +1347,45 @@ class MainWindow(QMainWindow):
         self.btn_add_manual_timing.clicked.connect(self._on_add_manual_timing_triggered)
         tl_tb_layout.addWidget(self.btn_add_manual_timing, alignment=Qt.AlignVCenter)
 
-        # Nút Snap viền overlap (ẩn khi không có lỗi)
+        self.btn_timing_sync = QPushButton("Sync Timing")
+        self.btn_timing_sync.setObjectName("btn_timing_sync")
+        self.btn_timing_sync.setFixedHeight(28)
+        self.btn_timing_sync.setIcon(get_icon("sliders", Theme.CYAN, 14))
+        self.btn_timing_sync.setIconSize(QSize(14, 14))
+        self.btn_timing_sync.setToolTip(
+            "Đồng bộ Timing: Dịch mốc hàng loạt (±ms), 2-Point Sync (khớp lệch FPS), và Snap vào Sóng âm / VAD (Ctrl+Shift+T)"
+        )
+        self.btn_timing_sync.setStyleSheet(self.btn_add_manual_timing.styleSheet())
+        self.btn_timing_sync.clicked.connect(self._action_open_timing_sync_dialog)
+        tl_tb_layout.addWidget(self.btn_timing_sync, alignment=Qt.AlignVCenter)
+
+        # Nút Snap viền overlap (ẩn khi không có lỗi hoặc khi đã có nút Chồng lấn)
         self.btn_snap_overlap = QPushButton("Snap viền")
         self.btn_snap_overlap.setObjectName("btn_snap_overlap")
         self.btn_snap_overlap.setFixedHeight(28)
-        self.btn_snap_overlap.setIcon(get_icon("magnet", "#F97316", 15))
-        self.btn_snap_overlap.setIconSize(QSize(15, 15))
+        self.btn_snap_overlap.setIcon(get_icon("magnet", Theme.WARNING, 14))
+        self.btn_snap_overlap.setIconSize(QSize(14, 14))
         self.btn_snap_overlap.setToolTip(
             "Tự động co mốc kết thúc của phụ đề trước lại (cách phụ đề sau 20ms) để triệt tiêu vùng chồng lấn"
         )
         self.btn_snap_overlap.setStyleSheet(f"""
             QPushButton {{
+                min-height: 26px;
+                max-height: 28px;
                 background-color: {Theme.SURFACE_ELEVATED};
-                border: 1px solid #F97316;
+                border: 1px solid {Theme.WARNING};
                 border-radius: 6px;
-                padding: 0px 10px;
+                padding: 0px 8px;
                 font-size: 11px;
                 font-weight: 600;
-                color: #F97316;
+                color: {Theme.WARNING};
             }}
             QPushButton:hover {{
-                background-color: #F97316;
-                color: #FFFFFF;
+                background-color: {Theme.WARNING};
+                color: {Theme.BG_APP};
             }}
             QPushButton:disabled {{
-                color: {Theme.TEXT_MUTED};
+                color: {Theme.TEXT_DISABLED};
                 border-color: {Theme.BORDER};
                 background-color: transparent;
             }}
@@ -1235,30 +1396,33 @@ class MainWindow(QMainWindow):
         tl_tb_layout.addWidget(self.btn_snap_overlap, alignment=Qt.AlignVCenter)
 
         self.btn_timeline_batch_scan = QPushButton("Gen Sub đã chọn")
-        self.btn_timeline_batch_scan.setIcon(get_icon("mic", "#818CF8", 15))
-        self.btn_timeline_batch_scan.setIconSize(QSize(15, 15))
+        self.btn_timeline_batch_scan.setIcon(get_icon("mic", Theme.CYAN, 14))
+        self.btn_timeline_batch_scan.setIconSize(QSize(14, 14))
         self.btn_timeline_batch_scan.setFixedHeight(28)
         self.btn_timeline_batch_scan.setEnabled(False)
+        self.btn_timeline_batch_scan.hide()
         self.btn_timeline_batch_scan.setToolTip(
             "Nhận diện Whisper cho các câu đang chọn (giữ Ctrl/Shift trên bảng hoặc Timeline để chọn nhiều câu)"
         )
         self.btn_timeline_batch_scan.setStyleSheet(f"""
             QPushButton {{
+                min-height: 26px;
+                max-height: 28px;
                 background-color: {Theme.SURFACE_ELEVATED};
-                border: 1px solid {Theme.BORDER};
+                border: 1px solid {Theme.BORDER_MUTED};
                 border-radius: 6px;
-                padding: 0px 10px;
+                padding: 0px 8px;
                 font-size: 11px;
                 font-weight: 500;
-                color: #F1F5F9;
+                color: {Theme.TEXT_PRIMARY};
             }}
             QPushButton:hover {{
-                border-color: #4F46E5;
+                border-color: {Theme.CYAN};
                 background-color: {Theme.SURFACE_SOFT};
                 color: #FFFFFF;
             }}
             QPushButton:disabled {{
-                color: {Theme.TEXT_MUTED};
+                color: {Theme.TEXT_DISABLED};
                 border-color: {Theme.BORDER};
                 background-color: transparent;
             }}
@@ -1268,30 +1432,33 @@ class MainWindow(QMainWindow):
 
         self.btn_timeline_batch_delete = QPushButton("Xóa đã chọn")
         self.btn_timeline_batch_delete.setObjectName("btn_timeline_batch_delete")
-        self.btn_timeline_batch_delete.setIcon(get_icon("trash", "#F87171", 15))
-        self.btn_timeline_batch_delete.setIconSize(QSize(15, 15))
+        self.btn_timeline_batch_delete.setIcon(get_icon("trash", Theme.DANGER, 14))
+        self.btn_timeline_batch_delete.setIconSize(QSize(14, 14))
         self.btn_timeline_batch_delete.setFixedHeight(28)
         self.btn_timeline_batch_delete.setEnabled(False)
+        self.btn_timeline_batch_delete.hide()
         self.btn_timeline_batch_delete.setToolTip(
             "Xóa các câu phụ đề đang chọn trên Bảng hoặc Timeline (Delete)"
         )
         self.btn_timeline_batch_delete.setStyleSheet(f"""
             QPushButton {{
+                min-height: 26px;
+                max-height: 28px;
                 background-color: {Theme.SURFACE_ELEVATED};
-                border: 1px solid {Theme.BORDER};
+                border: 1px solid {Theme.BORDER_MUTED};
                 border-radius: 6px;
-                padding: 0px 10px;
+                padding: 0px 8px;
                 font-size: 11px;
                 font-weight: 500;
-                color: #F1F5F9;
+                color: {Theme.TEXT_PRIMARY};
             }}
             QPushButton:hover {{
-                border-color: #EF4444;
-                background-color: {Theme.SURFACE_SOFT};
-                color: #FFFFFF;
+                border-color: {Theme.DANGER};
+                background-color: rgba(239, 68, 68, 0.14);
+                color: {Theme.DANGER};
             }}
             QPushButton:disabled {{
-                color: {Theme.TEXT_MUTED};
+                color: {Theme.TEXT_DISABLED};
                 border-color: {Theme.BORDER};
                 background-color: transparent;
             }}
@@ -1301,9 +1468,7 @@ class MainWindow(QMainWindow):
         )
         tl_tb_layout.addWidget(self.btn_timeline_batch_delete, alignment=Qt.AlignVCenter)
 
-        tl_tb_layout.addWidget(_make_toolbar_vsep(), alignment=Qt.AlignVCenter)
-
-        # Chồng lấn
+        # Chồng lấn (chỉ hiện khi phát hiện có đoạn chồng lấn)
         for action_btn in (
             self.sub_editor.fix_overlap_btn,
         ):
@@ -1393,6 +1558,8 @@ class MainWindow(QMainWindow):
         self.page_export.burn_hardsub_requested.connect(self._trigger_export_hardsub)
         self.page_export.export_batch_translation_requested.connect(self._on_export_batch_translation_requested)
         self.page_export.import_batch_translation_requested.connect(self._on_import_batch_translation_requested)
+        if hasattr(self.page_export, "open_review_requested"):
+            self.page_export.open_review_requested.connect(lambda: self.switch_page(10, animate=False))
         self.stack.addWidget(self.page_export)
 
         # Page 6 (Index 5): Settings Center
@@ -1404,6 +1571,10 @@ class MainWindow(QMainWindow):
         self.page_settings.appear_combo.currentIndexChanged.connect(self.apply_motion_config_to_player)
         self.page_settings.disappear_combo.currentIndexChanged.connect(self.apply_motion_config_to_player)
         self.page_settings.text_effect_combo.currentIndexChanged.connect(self.apply_motion_config_to_player)
+        if hasattr(self.page_settings, "chk_auto_audio_style"):
+            self.page_settings.chk_auto_audio_style.toggled.connect(
+                lambda checked: self._persist_canonical_setting("auto_audio_style", bool(checked))
+            )
         self.page_settings.canonical_autosave_checkbox.stateChanged.connect(
             self._on_canonical_autosave_enabled_changed
         )
@@ -1420,12 +1591,91 @@ class MainWindow(QMainWindow):
                 )
             )
         self.stack.addWidget(self.page_settings)
+
+        # Page 7 (Stack Index 6 / Nav ID 10): Subtitle Final Review V1.1 (Shared Player)
+        self.parking_player_host = QWidget(self)
+        self.parking_player_host.setObjectName("parking_player_host")
+        park_layout = QVBoxLayout(self.parking_player_host)
+        park_layout.setContentsMargins(0, 0, 0, 0)
+        park_layout.setSpacing(0)
+        self.parking_player_host.hide()
+
+        self.page_subtitle_review = SubtitleReviewPage(
+            hash_provider=self._compute_review_hashes_for_segment,
+            parent=self,
+        )
+        self.stack.addWidget(self.page_subtitle_review)
+
+        self.review_playlist_controller = ReviewPlaylistController(
+            self.video_player,
+            parent=self,
+        )
+        self.playback_coordinator = SharedPlaybackCoordinator(
+            video_player=self.video_player,
+            video_stack=self.video_stack,
+            workspace_host=self.workspace_player_host,
+            review_host=self.page_subtitle_review.review_player_host,
+            parking_host=self.parking_player_host,
+            dock_pip_callback=self.dock_pip_video,
+            stop_jog_callback=(
+                self.timeline_widget.stop_jog_audio
+                if hasattr(self, "timeline_widget") and hasattr(self.timeline_widget, "stop_jog_audio")
+                else None
+            ),
+            lock_timeline_input_callback=(
+                self.timeline_widget.set_input_locked
+                if hasattr(self, "timeline_widget") and hasattr(self.timeline_widget, "set_input_locked")
+                else None
+            ),
+            cancel_review_playback_callback=lambda: self.review_playlist_controller.cancel(pause=True),
+            parent=self,
+        )
+        self.review_playlist_controller.coordinator = self.playback_coordinator
+        self.page_subtitle_review.bind_playlist_controller(self.review_playlist_controller)
+        self.page_subtitle_review.open_in_studio_requested.connect(self._on_review_open_in_studio)
+        self.page_subtitle_review.open_workspace_requested.connect(
+            lambda: self.switch_page(1, animate=False)
+        )
+        self.page_subtitle_review.start_mode_b_requested.connect(
+            self._on_start_review_mode_b_requested
+        )
+        self.page_subtitle_review.end_review_session_requested.connect(
+            lambda: self._end_review_session_and_release_player(return_to_workspace=True)
+        )
+        self.page_subtitle_review.review_completion_requested.connect(
+            self._on_review_completion_requested
+        )
+        self.page_subtitle_review.export_selected_requested.connect(
+            self._on_review_export_selected_requested
+        )
+        self.page_subtitle_review.edit_segment_requested.connect(self._on_review_edit_segment_requested)
+        self.page_subtitle_review.add_missing_speech_requested.connect(self._on_review_add_missing_speech_requested)
+        self.page_subtitle_review.review_state_changed.connect(
+            self._on_review_state_changed_from_page
+        )
+        self.page_subtitle_review.retry_save_requested.connect(
+            lambda: self._persist_review_sidecar_if_possible(user_initiated=True, notify_on_error=True)
+        )
+        self._review_state_corrupt_error = None
+        self._review_state_identity_mismatch = None
+        self._review_bound_project_dir: Optional[str] = None
+        self._review_bound_identity: Optional[tuple[str, str, str, str]] = None
+        self._review_sidecar_dirty: bool = False
+        self._review_last_save_error: Optional[str] = None
+        self._pending_review_restore: Optional[dict] = None
+        self._restoring_review_session: bool = False
+        self._review_activation: Optional[ReviewActivation] = None
+        self._review_activation_epoch: int = 0
+        self._arming_review_activation: bool = False
+        self._review_pending_added_seg_id: Optional[str] = None
+        self._review_export_worker = None
+        self._preflight_close_confirmed = False
         self._sync_debug_logging_controls()
         self._canonical_status_timer = QTimer(self)
         self._canonical_status_timer.timeout.connect(self._update_canonical_save_status)
         self._canonical_status_timer.start(100)
 
-        # Page 7 (Index 6): Help Center
+        # Guidance / Shortcuts / Tour Engine (HelpCenterPage & AudioReviewPage removed; F1 hotkeys & tour preserved)
         self.tour_catalog = TourCatalog(RuntimePaths.get_resources_dir() / "tutorials")
         self.tour_progress_store = TourProgressStore(RuntimePaths.get_tutorial_progress_file())
         self.tour_environment = TourEnvironment(self._check_tour_precondition)
@@ -1470,18 +1720,6 @@ class MainWindow(QMainWindow):
             recovery=context.recovery,
             workflow_started=False,
         )
-        self.help_controller = HelpCenterController(
-            self.tour_catalog,
-            self.tour_progress_store,
-            self.tour_environment,
-            start_tour_fn=self._start_tour_from_help,
-            shortcut_provider=self.shortcut_provider,
-        )
-        self.page_help = HelpCenterPage(self.help_controller, self.shortcut_provider, self)
-        self.stack.addWidget(self.page_help)
-        self.tour_engine.tour_completed.connect(
-            lambda _guide_id: self.page_help.refresh()
-        )
 
         right_layout.addWidget(self.stack, stretch=1)
 
@@ -1516,32 +1754,16 @@ class MainWindow(QMainWindow):
         self.page_export.out_edit.textChanged.connect(self._on_export_dir_changed)
         self.out_input.textChanged.connect(self._on_out_input_changed)
 
+        from ui.widgets.smooth_progress_bar import SmoothProgressBar
         prog_action_row = QHBoxLayout()
         prog_action_row.setSpacing(12)
-        self.progress_bar = QProgressBar()
+        self.progress_bar = SmoothProgressBar()
         self.progress_bar.setObjectName("pbar_main_bottom")
         self.progress_bar.setFixedHeight(20)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setAlignment(Qt.AlignCenter)
         self.progress_bar.setFormat("0%")
-        self.progress_bar.setStyleSheet(f"""
-            QProgressBar#pbar_main_bottom {{
-                background-color: {Theme.SURFACE_SOFT};
-                border: 1px solid {Theme.BORDER};
-                border-radius: 6px;
-                min-height: 20px;
-                max-height: 22px;
-                text-align: center;
-                color: #FFFFFF;
-                font-size: 11px;
-                font-weight: 700;
-            }}
-            QProgressBar#pbar_main_bottom::chunk {{
-                background: {Theme.PRIMARY_GRADIENT};
-                border-radius: 5px;
-            }}
-        """)
 
         self.progress_anim = QPropertyAnimation(self.progress_bar, b"value")
         self.progress_anim.setDuration(400)
@@ -1572,6 +1794,38 @@ class MainWindow(QMainWindow):
         prog_action_row.addWidget(open_folder_btn)
 
         bottom_layout.addLayout(prog_action_row)
+
+        self.batch_cleanup_bar = QFrame()
+        self.batch_cleanup_bar.setObjectName("BatchCleanupBar")
+        self.batch_cleanup_bar.setFixedHeight(42)
+        self.batch_cleanup_bar.setStyleSheet(
+            f"QFrame#BatchCleanupBar {{"
+            f" background-color: {Theme.SURFACE_ELEVATED};"
+            f" border-top: 1px solid {Theme.BORDER_MUTED};"
+            f" border-left: 4px solid {Theme.WARNING};"
+            f"}}"
+        )
+        cleanup_bar_layout = QHBoxLayout(self.batch_cleanup_bar)
+        cleanup_bar_layout.setContentsMargins(12, 5, 12, 5)
+        cleanup_bar_layout.setSpacing(10)
+        self.lbl_batch_cleanup_status = QLabel("")
+        self.lbl_batch_cleanup_status.setObjectName("lbl_batch_cleanup_status")
+        self.lbl_batch_cleanup_status.setStyleSheet(
+            f"color: #F8FAFC; font-size: 12px; font-weight: 500; background: transparent; border: none;"
+        )
+        self.btn_batch_cleanup_cancel = QPushButton("Hủy xóa")
+        self.btn_batch_cleanup_cancel.setObjectName("btn_batch_cleanup_cancel")
+        self.btn_batch_cleanup_cancel.setCursor(Qt.PointingHandCursor)
+        self.btn_batch_cleanup_cancel.setFixedHeight(30)
+        self.btn_batch_cleanup_cancel.setProperty("variant", "secondary")
+        self.btn_batch_cleanup_cancel.clicked.connect(
+            lambda: self._cancel_pending_batch_drop_cleanups(user_cancelled=True)
+        )
+        cleanup_bar_layout.addWidget(self.lbl_batch_cleanup_status, stretch=1)
+        cleanup_bar_layout.addWidget(self.btn_batch_cleanup_cancel)
+        self.batch_cleanup_bar.hide()
+        right_layout.addWidget(self.batch_cleanup_bar)
+
         right_layout.addWidget(self.bottom_frame)
         # Keep the central workspace expanding when the drawer is closed.
         root_layout.addWidget(right_area, stretch=1)
@@ -1645,6 +1899,36 @@ class MainWindow(QMainWindow):
             project_service = getattr(self, "project_service", None)
             if project_service is not None and project is not None:
                 project_service.mark_dirty()
+            if hasattr(self, "_reconcile_review_qc_state"):
+                self._reconcile_review_qc_state(save_sidecar=True)
+
+    def _on_style_presets_configured(self, new_presets: dict):
+        """Áp dụng thông số tùy biến của Loud/Whisper/Custom lên Overlay, lưu vào ProjectState và làm mới Preview."""
+        import copy
+
+        project = getattr(getattr(self, "project_service", None), "current_project", None)
+        if project and hasattr(project, "state"):
+            project.state.style_presets = copy.deepcopy(new_presets)
+            self.project_service.mark_dirty()
+        if hasattr(self, "inspector_panel") and hasattr(self.inspector_panel, "update_preset_hints"):
+            self.inspector_panel.update_preset_hints(new_presets)
+        if hasattr(self, "video_player") and self.video_player:
+            if hasattr(self.video_player, "subtitle_overlay"):
+                self.video_player.subtitle_overlay.set_custom_presets(new_presets)
+            if hasattr(self.video_player, "refresh_current_subtitle"):
+                self.video_player.refresh_current_subtitle()
+        if hasattr(self, "_reconcile_review_qc_state"):
+            self._reconcile_review_qc_state(save_sidecar=True)
+
+    def _on_inspector_preset_changed(self, preset: str):
+        """Thay đổi preset cho các câu đang chọn khi người dùng đổi trên tab Style."""
+        if not hasattr(self, "sub_editor") or not self.sub_editor.all_segments:
+            return
+        selected = self.sub_editor.get_selected_or_current_indices()
+        if selected:
+            self.sub_editor._set_style_preset_for_indices(selected, preset)
+            if hasattr(self, "project_service") and self.project_service:
+                self.project_service.mark_dirty()
 
     def _sync_subtitle_placement_from_project(self):
         project = getattr(getattr(self, "project_service", None), "current_project", None)
@@ -1656,6 +1940,26 @@ class MainWindow(QMainWindow):
                 self._on_subtitle_style_changed(saved_style)
                 if project and hasattr(project, "state"):
                     project.state.dirty = was_dirty
+        saved_presets = getattr(getattr(project, "state", None), "segment_styles", None)
+        saved_style_presets = getattr(getattr(project, "state", None), "style_presets", None) or {}
+        if hasattr(self, "inspector_panel") and hasattr(self.inspector_panel, "update_preset_hints"):
+            self.inspector_panel.update_preset_hints(saved_style_presets)
+        if hasattr(self, "video_player") and self.video_player and hasattr(self.video_player, "subtitle_overlay"):
+            self.video_player.subtitle_overlay.set_custom_presets(saved_style_presets)
+        if saved_presets and hasattr(self, "sub_editor") and self.sub_editor.all_segments:
+            for i, s in enumerate(self.sub_editor.all_segments):
+                stt_key = str(s.get("stt", i + 1))
+                sid = str(s.get("id", ""))
+                preset = saved_presets.get(stt_key) or saved_presets.get(sid)
+                if preset:
+                    s["style_preset"] = preset
+            self.sub_editor.render_page()
+            curr_idx = getattr(self.sub_editor, "current_index", 0)
+            if curr_idx < 0:
+                curr_idx = 0
+            if 0 <= curr_idx < len(self.sub_editor.all_segments) and hasattr(self, "inspector_panel"):
+                active_preset = self.sub_editor.all_segments[curr_idx].get("style_preset", "normal")
+                self.inspector_panel.set_current_preset(active_preset)
         if hasattr(self, "video_player") and self.video_player and hasattr(self.video_player, "refresh_current_subtitle"):
             self.video_player.refresh_current_subtitle()
         placement = getattr(getattr(project, "state", None), "subtitle_placement", None)
@@ -1693,6 +1997,8 @@ class MainWindow(QMainWindow):
             mark_dirty=True,
         )
         self.video_player.set_position_edit_mode(style.get("position_edit_mode", False))
+        if hasattr(self, "_reconcile_review_qc_state"):
+            self._reconcile_review_qc_state(save_sidecar=True)
 
     # Backwards-compatible name for callers from the first refactor pass.
     _apply_subtitle_style = _on_subtitle_style_changed
@@ -1729,11 +2035,15 @@ class MainWindow(QMainWindow):
         if duration_ms > 0:
             if getattr(self, "generation_panel", None) and self.generation_panel.video_duration_ms <= 0:
                 self.generation_panel.set_video_duration(duration_ms)
+            if getattr(self, "quality_inspector_panel", None):
+                self.quality_inspector_panel.set_video_duration(duration_ms)
             if getattr(self, "timeline_widget", None) and getattr(self.timeline_widget, "duration_ms", 0) <= 0:
                 if hasattr(self.timeline_widget, "set_duration"):
                     self.timeline_widget.set_duration(duration_ms)
                 else:
                     self.timeline_widget.duration_ms = duration_ms
+            if getattr(self, "_pending_review_restore", None) and hasattr(self, "_try_complete_pending_review_restore"):
+                self._try_complete_pending_review_restore()
 
     def _on_waveform_ready_slot(self, req_vid_path, duration_ms, peaks):
         req_norm = os.path.normpath(req_vid_path).casefold()
@@ -1747,6 +2057,8 @@ class MainWindow(QMainWindow):
 
         try:
             self.generation_panel.set_video_duration(duration_ms)
+            if getattr(self, "quality_inspector_panel", None) and duration_ms > 0:
+                self.quality_inspector_panel.set_video_duration(duration_ms)
             # 3. [FIX REVIEW 1] Nạp Data Provider SAU KHI cả SRT và Sóng âm đã sẵn sàng trên Main Thread
             self.timeline_data_provider.load_runtime_data(self.sub_editor.all_segments, duration_ms)
 
@@ -1768,6 +2080,15 @@ class MainWindow(QMainWindow):
                 peaks,
                 vad_data=vad_data
             )
+            if hasattr(self, "page_subtitle_review") and self.page_subtitle_review is not None:
+                wf_widget = getattr(getattr(self.timeline_widget, "container", None), "waveform", None)
+                chunk_ms = int(getattr(wf_widget, "chunk_ms", 10) or 10) if wf_widget is not None else 10
+                self.page_subtitle_review.set_waveform_cache(peaks, chunk_ms=chunk_ms, vad_data=vad_data)
+                if getattr(self, "_pending_review_restore", None) and hasattr(self, "_try_complete_pending_review_restore"):
+                    self._try_complete_pending_review_restore()
+            jog_pcm = getattr(self, "_pending_jog_pcm", {}).pop(req_norm, None)
+            if jog_pcm is not None and hasattr(self.timeline_widget, "set_audio_pcm"):
+                self.timeline_widget.set_audio_pcm(jog_pcm, WaveformService.SAMPLE_RATE)
             self._emit_debug_event("waveform", "waveform accepted")
         except RuntimeError as e:
             print(f"[ERROR-WAVEFORM] Timeline rendering failed: {e}", file=sys.stderr)
@@ -1791,13 +2112,41 @@ class MainWindow(QMainWindow):
 
     def _toggle_playback_shortcut(self):
         focus = QApplication.focusWidget()
-        if isinstance(focus, (QLineEdit, QTextEdit)):
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
             return
+        coord = getattr(self, "playback_coordinator", None)
+        if coord is not None:
+            if coord.is_none_mode():
+                return
+            if coord.is_review_mode():
+                if hasattr(self, "review_playlist_controller") and self.review_playlist_controller:
+                    self.review_playlist_controller.toggle_play_pause()
+                return
         if hasattr(self.video_player, "toggle_playback"):
             self.video_player.toggle_playback()
 
+    def _on_workspace_editor_seek_requested(self, target_ms: int):
+        coord = getattr(self, "playback_coordinator", None)
+        if coord is not None and not coord.is_workspace_mode():
+            return
+        if hasattr(self, "video_player") and self.video_player:
+            self.video_player.set_position(target_ms)
+
+    def _on_workspace_subtitle_cleared(self):
+        coord = getattr(self, "playback_coordinator", None)
+        if coord is not None and not coord.is_workspace_mode():
+            return
+        if hasattr(self, "sub_editor") and self.sub_editor:
+            self.sub_editor.clear_highlight()
+        track = getattr(getattr(getattr(self, "timeline_widget", None), "container", None), "track", None)
+        if track is not None and hasattr(track, "set_playing_segment_id"):
+            track.set_playing_segment_id(None)
+
 
     def _on_timeline_live_edit_video_scrub(self, changes, edit_mode):
+        coord = getattr(self, "playback_coordinator", None)
+        if coord is not None and not coord.is_workspace_mode():
+            return
         if not changes: return
         segment_id, start_ms, end_ms = changes[0]
         # Scrub video based on which edge is being dragged
@@ -1847,7 +2196,17 @@ class MainWindow(QMainWindow):
             return
 
         from core.subtitle.selection_controller import SelectionSource
-        if source in (SelectionSource.PLAYBACK, SelectionSource.TIMELINE):
+        if source == SelectionSource.PLAYBACK:
+            return
+        if source == SelectionSource.TIMELINE:
+            if 0 <= index < len(self.sub_editor.all_segments) and hasattr(self, "video_player") and self.video_player:
+                seg = self.sub_editor.all_segments[index]
+                from ui.SubEditor import time_str_to_ms
+                start_ms = time_str_to_ms(seg['start']) if 'start' in seg else seg.get('start_ms', 0)
+                end_ms = time_str_to_ms(seg['end']) if 'end' in seg else seg.get('end_ms', 0)
+                if hasattr(self.video_player, "prepare_segment_bounds"):
+                    self.video_player.prepare_segment_bounds(start_ms, end_ms)
+            self._update_timeline_batch_scan_button()
             return
 
         if index >= 0 and index < len(self.sub_editor.all_segments):
@@ -1862,6 +2221,9 @@ class MainWindow(QMainWindow):
         self._update_timeline_batch_scan_button()
 
     def _on_playback_subtitle_changed(self, stt: int, start_ms: int, text: str):
+        coord = getattr(self, "playback_coordinator", None)
+        if coord is not None and not coord.is_workspace_mode():
+            return
         if not (hasattr(self, "video_player") and hasattr(self.video_player, "isPlaying") and self.video_player.isPlaying()):
             return
         if not hasattr(self, "sub_editor") or not self.sub_editor:
@@ -1872,8 +2234,23 @@ class MainWindow(QMainWindow):
             int(stt) - 1,
         )
         self.sub_editor.sync_playback_highlight(target_idx)
+        track = getattr(getattr(getattr(self, "timeline_widget", None), "container", None), "track", None)
+        if track is not None and hasattr(track, "set_playing_segment_id"):
+            playing_id = None
+            if 0 <= target_idx < len(segs):
+                seg = segs[target_idx]
+                playing_id = str(seg.get("id") or seg.get("stt") or (target_idx + 1))
+            track.set_playing_segment_id(playing_id)
 
     def _on_segment_focused(self, start_ms, end_ms, auto_play: bool = False):
+        coord = getattr(self, "playback_coordinator", None)
+        if coord is not None and not coord.is_workspace_mode():
+            return
+        if hasattr(self, "sub_editor") and hasattr(self, "inspector_panel") and hasattr(self.inspector_panel, "set_current_preset"):
+            curr_idx = getattr(self.sub_editor, "current_index", -1)
+            segs = getattr(self.sub_editor, "all_segments", None) or []
+            if 0 <= curr_idx < len(segs):
+                self.inspector_panel.set_current_preset(segs[curr_idx].get("style_preset", "normal"))
         if hasattr(self, 'video_player') and self.video_player:
             if auto_play:
                 self.video_player.play_segment(start_ms, end_ms)
@@ -1966,6 +2343,7 @@ class MainWindow(QMainWindow):
         if gen_panel is not None:
             if _check_running(getattr(gen_panel, "generation_service", None)):
                 return True
+
         return False
 
     def _resolve_scan_language(self, settings: dict) -> tuple[str | None, str]:
@@ -1988,8 +2366,10 @@ class MainWindow(QMainWindow):
     ):
         iso_lang, _ = self._resolve_scan_language(settings)
         apply_preset = bool((settings or {}).get("apply_preset_to_rescan", False))
+        preset_key = str((settings or {}).get("vad_preset", "standard") or "standard")
+        is_reverb_preset = apply_preset and preset_key == "cfg9"
         is_custom_or_cfg9 = apply_preset
-        if force_no_vad:
+        if force_no_vad or is_reverb_preset:
             rescan_use_vad = False
         elif scan_mode == "timing":
             rescan_use_vad = True
@@ -2030,10 +2410,11 @@ class MainWindow(QMainWindow):
             vad_threshold=float(settings.get("vad_threshold", 0.35)) if is_custom_or_cfg9 else None,
             vad_speech_pad_ms=int(settings.get("vad_speech_pad_ms", 300)),
             vad_max_speech_duration_s=float(settings.get("vad_max_speech_duration_s", 6.0)) if is_custom_or_cfg9 else None,
-            min_speech_duration_ms=120,
-            no_speech_threshold=0.85 if force_no_vad else None,
-            log_prob_threshold=-1.5 if force_no_vad else None,
-            speech_filter=True,
+            min_speech_duration_ms=100 if is_reverb_preset else 120,
+            no_speech_threshold=0.85 if force_no_vad else (0.80 if is_reverb_preset else None),
+            log_prob_threshold=-1.5 if force_no_vad else (-1.2 if is_reverb_preset else None),
+            speech_filter=not is_reverb_preset,
+            moan_filter=False if (force_no_vad or is_reverb_preset) else bool(settings.get("moan_filter", False)),
             hotwords=hotwords,
             reference_context=ref_story_summary,
             patience=1.5,
@@ -2261,6 +2642,10 @@ class MainWindow(QMainWindow):
             Toast.show_info(self, info_msg)
             if hasattr(self.sub_editor, "show_scan_recovery_banner"):
                 self.sub_editor.show_scan_recovery_banner(segment_id, info_msg)
+        elif "tiếng rên/thở" in str(error_msg or ""):
+            Toast.show_info(self, error_msg)
+            if hasattr(self.sub_editor, "show_scan_recovery_banner"):
+                self.sub_editor.show_scan_recovery_banner(segment_id, error_msg)
         else:
             Toast.show_warning(self, error_msg)
             self.append_log(f"❌ [LỖI Scan Đoạn] {error_msg}")
@@ -2280,8 +2665,10 @@ class MainWindow(QMainWindow):
             if track and hasattr(track, "selected_ids") and track.selected_ids:
                 track_ids = set(track.selected_ids)
                 track_indices = sorted(
-                    i for i, seg in enumerate(self.sub_editor.all_segments)
+                    i
+                    for i, seg in enumerate(self.sub_editor.all_segments)
                     if seg.get("id") in track_ids
+                    or str(seg.get("id") or seg.get("stt") or (i + 1)) in track_ids
                 )
 
         # 1. Ưu tiên nguồn chân lý SubtitleSelectionController (chuẩn cả đa chọn xuyên trang từ Timeline lẫn Bảng)
@@ -2316,13 +2703,14 @@ class MainWindow(QMainWindow):
         return indices if indices else []
 
     def _update_timeline_batch_scan_button(self):
-        """Cập nhật trạng thái và số lượng câu phụ đề trên nút Gen Sub & Xóa của Timeline."""
+        """Cập nhật trạng thái, ẩn/hiện hợp lý các nút ngữ cảnh theo số câu đang chọn trên Timeline."""
         has_scan = hasattr(self, "btn_timeline_batch_scan")
         has_del = hasattr(self, "btn_timeline_batch_delete")
         if not has_scan and not has_del:
             return
         selected = self._get_selected_sub_indices()
         count = len(selected)
+        has_selection = count > 0
         if has_scan:
             prefix = "🎙️ " if "🎙️" in self.btn_timeline_batch_scan.text() else ""
             if count > 1:
@@ -2334,6 +2722,7 @@ class MainWindow(QMainWindow):
             else:
                 self.btn_timeline_batch_scan.setText(f"{prefix}Gen Sub đã chọn")
                 self.btn_timeline_batch_scan.setEnabled(False)
+            self.btn_timeline_batch_scan.setVisible(has_selection)
         if has_del:
             if count > 1:
                 self.btn_timeline_batch_delete.setText(f"Xóa ({count} câu)")
@@ -2344,6 +2733,13 @@ class MainWindow(QMainWindow):
             else:
                 self.btn_timeline_batch_delete.setText("Xóa đã chọn")
                 self.btn_timeline_batch_delete.setEnabled(False)
+            self.btn_timeline_batch_delete.setVisible(has_selection)
+        nudge_group = getattr(self, "_tl_nudge_group", None)
+        if nudge_group is not None:
+            nudge_group.setVisible(has_selection)
+        sep_nudge = getattr(self, "_tl_sep_nudge", None)
+        if sep_nudge is not None:
+            sep_nudge.setVisible(has_selection)
 
     def _on_timeline_delete_selected_requested(self, segment_ids: set):
         """Chuyển yêu cầu xóa từ TimelineController về luồng xóa thống nhất."""
@@ -2406,10 +2802,10 @@ class MainWindow(QMainWindow):
     def _on_timeline_track_overlap_changed(self, count: int):
         if hasattr(self, "btn_snap_overlap"):
             self.btn_snap_overlap.setEnabled(count > 0)
-            if count > 0:
-                self.btn_snap_overlap.show()
-            else:
-                self.btn_snap_overlap.hide()
+            # Nút Chồng lấn (dropdown) đã hiển thị trên top toolbar và Snap viền có sẵn ở hàng dưới Timeline
+            fix_btn = getattr(getattr(self, "sub_editor", None), "fix_overlap_btn", None)
+            show_top_snap = count > 0 and not (fix_btn is not None and not fix_btn.isHidden())
+            self.btn_snap_overlap.setVisible(show_top_snap)
 
     def _on_snap_overlap_triggered(self):
         if hasattr(self, "timeline_controller") and self.timeline_controller:
@@ -2444,10 +2840,8 @@ class MainWindow(QMainWindow):
         progress.setAutoClose(False)
         progress.setAutoReset(False)
 
-        pbar = progress.findChild(QProgressBar)
-        if pbar:
-            pbar.setTextVisible(False)
-            pbar.setFixedHeight(8)
+        from ui.widgets.smooth_progress_bar import SmoothProgressBar
+        SmoothProgressBar.attach_to_dialog(progress, height=16, text_visible=False)
 
         # Style hộp thoại Dark Theme cao cấp đồng bộ với ứng dụng
         progress.setStyleSheet(f"""
@@ -2602,21 +2996,33 @@ class MainWindow(QMainWindow):
         def on_segment_completed(seg_id, text):
             nonlocal saved_any
             saved_any = True
-            updated = False
+            updated_idx = -1
             for i, seg in enumerate(self.sub_editor.all_segments):
                 sid = str(seg.get("id") or seg.get("stt") or (i + 1))
                 if sid == str(seg_id):
                     seg["id"] = sid
                     seg["text"] = text
                     seg["original_text"] = text
-                    updated = True
+                    updated_idx = i
                     break
-            if updated:
-                curr_idx = self.sub_editor.current_index
-                if 0 <= curr_idx < len(self.sub_editor.all_segments):
-                    if str(self.sub_editor.all_segments[curr_idx].get("id")) == str(seg_id):
-                        self.sub_editor.current_editor.text_edit.setPlainText(text)
+            if updated_idx >= 0:
+                if hasattr(self.sub_editor, "update_row_text_in_place"):
+                    self.sub_editor.update_row_text_in_place(updated_idx, text)
+                elif (
+                    0 <= self.sub_editor.current_index < len(self.sub_editor.all_segments)
+                    and str(self.sub_editor.all_segments[self.sub_editor.current_index].get("id")) == str(seg_id)
+                ):
+                    te = self.sub_editor.current_editor.text_edit
+                    te.blockSignals(True)
+                    try:
+                        te.setPlainText(text)
+                    finally:
+                        te.blockSignals(False)
                 self.sub_editor.sync_to_controller()
+                if getattr(self, "timeline_controller", None) is not None:
+                    self.timeline_controller.sync_from_editor_segments(self.sub_editor.all_segments)
+                if hasattr(self, "video_player") and hasattr(self.video_player, "refresh_current_subtitle"):
+                    self.video_player.refresh_current_subtitle()
                 if getattr(self, "project_service", None):
                     self.project_service.mark_dirty()
 
@@ -2630,6 +3036,10 @@ class MainWindow(QMainWindow):
             self._batch_scan_worker = None
             progress.close()
             self.sub_editor.render_page()
+            if saved_any:
+                self.sub_editor.live_edit_applied.emit(self.sub_editor.all_segments)
+                if hasattr(self, "video_player") and hasattr(self.video_player, "refresh_current_subtitle"):
+                    self.video_player.refresh_current_subtitle()
             self._update_timeline_batch_scan_button()
             self._sync_translation_batch_ui()
             if saved_any and hasattr(self, "_save_current_project") and hasattr(self, "revision_tracker"):
@@ -2676,7 +3086,8 @@ class MainWindow(QMainWindow):
             if getattr(self, "selection_controller", None) is not None:
                 from core.subtitle.selection_controller import SelectionSource
                 self.selection_controller.clear_selection(SelectionSource.PROGRAMMATIC)
-            self.sub_editor.update_empty_state()
+            if hasattr(self.sub_editor, "update_empty_state"):
+                self.sub_editor.update_empty_state()
         elif self.sub_editor.current_index >= len(segs):
             valid_idx = len(segs) - 1
             if getattr(self, "selection_controller", None) is not None:
@@ -2696,12 +3107,45 @@ class MainWindow(QMainWindow):
         if hasattr(self, "video_player") and hasattr(self.video_player, "refresh_current_subtitle"):
             self.video_player.refresh_current_subtitle()
         self._update_timeline_batch_scan_button()
+        if getattr(self, "quality_inspector_panel", None) is not None:
+            self.quality_inspector_panel.set_segments(segs)
+            self.quality_inspector_panel.refresh()
+        if hasattr(self, "_reconcile_review_qc_state"):
+            self._reconcile_review_qc_state(save_sidecar=True)
+        if hasattr(self, "page_subtitle_review") and self.page_subtitle_review is not None:
+            self._sync_review_page_from_live_data(preserve_position=True)
         if (
             getattr(self, "project_service", None) is not None
             and getattr(self.project_service, "current_project", None) is not None
+            and not getattr(getattr(self.project_service.current_project, "state", None), "dirty", False)
             and callable(getattr(self.project_service, "mark_dirty", None))
         ):
             self.project_service.mark_dirty()
+
+    def _is_workspace_mode_active(self) -> bool:
+        coord = getattr(self, "playback_coordinator", None)
+        return coord is None or coord.is_workspace_mode()
+
+    def _is_pip_sync_active(self) -> bool:
+        pip = getattr(self, "pip_window", None)
+        return pip is not None and pip.isVisible() and self._is_workspace_mode_active()
+
+    def _on_pip_video_frame_changed(self, frame):
+        if self._is_pip_sync_active():
+            self.pip_window.set_video_frame(frame)
+
+    def _on_pip_play_pause_requested(self):
+        if self._is_workspace_mode_active() and hasattr(self, "video_player") and self.video_player:
+            self.video_player.toggle_playback()
+
+    def _on_pip_seek_requested(self, pos_ms: int):
+        if self._is_workspace_mode_active() and hasattr(self, "video_player") and self.video_player:
+            self.video_player.set_position(pos_ms)
+
+    def _run_in_workspace_only(self, fn):
+        if not self._is_workspace_mode_active():
+            return
+        fn()
 
     def _setup_global_shortcuts(self):
         self.shortcut_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
@@ -2709,22 +3153,48 @@ class MainWindow(QMainWindow):
         self.shortcut_redo = QShortcut(QKeySequence("Ctrl+Y"), self)
         self.shortcut_redo.activated.connect(self.undo_manager.redo)
         self.shortcut_merge = QShortcut(QKeySequence("Ctrl+M"), self)
-        self.shortcut_merge.activated.connect(self.sub_editor.trigger_merge)
+        self.shortcut_merge.activated.connect(
+            lambda: self._run_in_workspace_only(self.sub_editor.trigger_merge)
+        )
         self.shortcut_split = QShortcut(QKeySequence("Ctrl+Shift+S"), self)
         self.shortcut_split.activated.connect(
-            lambda: self.sub_editor.trigger_split(self.video_player.get_current_time_ms())
+            lambda: self._run_in_workspace_only(
+                lambda: self.sub_editor.trigger_split(self.video_player.get_current_time_ms())
+            )
         )
         self.shortcut_split_k = QShortcut(QKeySequence("Ctrl+K"), self)
-        self.shortcut_split_k.activated.connect(self.trigger_split_at_playhead)
+        self.shortcut_split_k.activated.connect(
+            lambda: self._run_in_workspace_only(self.trigger_split_at_playhead)
+        )
         self.shortcut_insert_timing = QShortcut(QKeySequence("Insert"), self)
-        self.shortcut_insert_timing.activated.connect(self._on_add_manual_timing_triggered)
+        self.shortcut_insert_timing.activated.connect(
+            lambda: self._run_in_workspace_only(self._on_add_manual_timing_triggered)
+        )
         self.shortcut_mark_in = QShortcut(QKeySequence("["), self)
-        self.shortcut_mark_in.activated.connect(self._on_manual_mark_in)
+        self.shortcut_mark_in.activated.connect(
+            lambda: self._run_in_workspace_only(self._on_manual_mark_in)
+        )
         self.shortcut_mark_out = QShortcut(QKeySequence("]"), self)
-        self.shortcut_mark_out.activated.connect(self._on_manual_mark_out)
+        self.shortcut_mark_out.activated.connect(
+            lambda: self._run_in_workspace_only(self._on_manual_mark_out)
+        )
+        self.shortcut_timing_sync = QShortcut(QKeySequence("Ctrl+Shift+T"), self)
+        self.shortcut_timing_sync.activated.connect(
+            lambda: self._run_in_workspace_only(self._action_open_timing_sync_dialog)
+        )
+        self.shortcut_ripple_playhead = QShortcut(QKeySequence("Ctrl+Shift+J"), self)
+        self.shortcut_ripple_playhead.activated.connect(
+            lambda: self._run_in_workspace_only(self._action_ripple_shift_to_playhead)
+        )
         self.shortcut_help = QShortcut(QKeySequence("F1"), self)
         self.shortcut_help.setContext(Qt.ApplicationShortcut)
-        self.shortcut_help.activated.connect(lambda: self.switch_page(7))
+        self.shortcut_help.activated.connect(self.action_show_hotkeys)
+        self.shortcut_reload = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
+        self.shortcut_reload.setContext(Qt.ApplicationShortcut)
+        self.shortcut_reload.activated.connect(self.action_reload_app)
+        self.shortcut_hard_reload = QShortcut(QKeySequence("Ctrl+Shift+Alt+R"), self)
+        self.shortcut_hard_reload.setContext(Qt.ApplicationShortcut)
+        self.shortcut_hard_reload.activated.connect(lambda: self.action_reload_app(hard_restart=True))
         QApplication.instance().installEventFilter(self)
 
     def _register_help_shortcuts(self):
@@ -2738,11 +3208,85 @@ class MainWindow(QMainWindow):
             (self.shortcut_merge, "merge", "Merge"),
             (self.shortcut_split, "split", "Split"),
             (self.shortcut_split_k, "split_at_playhead", "Split at Playhead"),
-            (self.shortcut_help, "help.center", "Open Help Center"),
+            (self.shortcut_insert_timing, "add_manual_timing", "Add Manual Timing"),
+            (self.shortcut_mark_in, "manual_mark_in", "Mark In (Start Timing)"),
+            (self.shortcut_mark_out, "manual_mark_out", "Mark Out (Create Timing)"),
+            (self.shortcut_timing_sync, "timing_sync", "Timing Sync Dialog"),
+            (self.shortcut_ripple_playhead, "ripple_shift_playhead", "Ripple Shift to Playhead"),
+            (self.shortcut_reload, "reload_app", "Reload App"),
+            (self.shortcut_help, "help.hotkeys", "Open Hotkeys Cheatsheet"),
             (self.sub_editor.shortcut_prev, "previous_subtitle", "Previous Subtitle"),
             (self.sub_editor.shortcut_next, "next_subtitle", "Next Subtitle"),
         ):
             self.shortcut_provider.register_shortcut(shortcut, action_id, label)
+
+    def _is_any_background_task_running_for_reload(self) -> bool:
+        if hasattr(self, "_is_any_ai_process_running") and self._is_any_ai_process_running():
+            return True
+        for attr in ("_audio_export_worker", "worker", "hardsub_worker"):
+            worker = getattr(self, attr, None)
+            if worker is not None and callable(getattr(worker, "isRunning", None)) and worker.isRunning():
+                return True
+        return False
+
+    def action_reload_app(self, *, hard_restart: bool = False) -> bool:
+        """Lưu trạng thái hiện tại và tải lại cửa sổ tại chỗ (Ctrl+Shift+R) hoặc khởi động lại tiến trình (Ctrl+Shift+Alt+R)."""
+        from ui.toast import Toast
+
+        if self._is_any_background_task_running_for_reload():
+            Toast.show_warning(
+                self,
+                "Không thể tải lại ứng dụng khi tiến trình AI hoặc xuất tệp đang chạy.",
+            )
+            return False
+
+        # Đóng các hộp thoại modal đang mở (nếu có) trước khi tải lại cửa sổ để tránh kẹt vòng lặp exec() lồng nhau
+        try:
+            app = QApplication.instance()
+            if app is not None:
+                for w in list(app.topLevelWidgets()):
+                    if w is not self and isinstance(w, QDialog) and w.isVisible():
+                        w.reject()
+        except Exception:
+            pass
+
+        target_path = ""
+        project_dir = getattr(getattr(self, "project_service", None), "project_dir", None)
+        if project_dir and os.path.isdir(str(project_dir)):
+            target_path = str(project_dir)
+        elif hasattr(self, "_resolve_active_export_video_path"):
+            video_path = self._resolve_active_export_video_path()
+            if video_path and os.path.isfile(video_path):
+                target_path = video_path
+
+        flush_before_close = getattr(self, "_flush_canonical_save_before_close", None)
+        if callable(flush_before_close):
+            try:
+                flush_before_close()
+            except Exception:
+                pass
+
+        proj = getattr(getattr(self, "project_service", None), "current_project", None)
+        is_project_dirty = bool(
+            (getattr(self, "revision_tracker", None) and self.revision_tracker.is_dirty)
+            or (getattr(getattr(proj, "state", None), "dirty", False) is True)
+        )
+        if proj is not None and is_project_dirty:
+            if not self.action_save_project():
+                return False
+
+        self._reload_target_path = target_path
+        self._reload_active_nav_index = getattr(self, "_active_nav_index", None)
+
+        in_process_callback = getattr(self, "_in_process_reload_callback", None)
+        if not hard_restart and callable(in_process_callback):
+            self._reload_requested = False
+            in_process_callback(self)
+            return True
+
+        self._reload_requested = True
+        self.close()
+        return True
 
     @property
     def generation_dock(self):
@@ -2790,13 +3334,9 @@ class MainWindow(QMainWindow):
         self.drawer_anim.start()
 
     def _set_drawer_toggle_icon(self, drawer_visible: bool):
-        from PySide6.QtWidgets import QStyle
-        arrow = (
-            QStyle.StandardPixmap.SP_ArrowRight
-            if drawer_visible
-            else QStyle.StandardPixmap.SP_ArrowLeft
-        )
-        self.btn_drawer_toggle.setIcon(self.style().standardIcon(arrow))
+        icon_name = "chevron-right" if drawer_visible else "chevron-left"
+        self.btn_drawer_toggle.setIcon(get_icon(icon_name, Theme.TEXT_PRIMARY, 14))
+        self.btn_drawer_toggle.setIconSize(QSize(14, 14))
 
     @Slot(object)
     def _on_drawer_anim_step(self, pos):
@@ -2905,8 +3445,10 @@ class MainWindow(QMainWindow):
         super().changeEvent(event)
 
     def trigger_split_at_playhead(self):
+        if not self._is_workspace_mode_active():
+            return
         focus_widget = QApplication.focusWidget()
-        if isinstance(focus_widget, (QTextEdit, QLineEdit)):
+        if isinstance(focus_widget, (QTextEdit, QLineEdit, QPlainTextEdit)):
             return
         if not hasattr(self, "video_player") or not hasattr(self, "sub_editor"):
             return
@@ -2922,8 +3464,10 @@ class MainWindow(QMainWindow):
             )
 
     def replay_focused_segment(self):
+        if not self._is_workspace_mode_active():
+            return
         focus_widget = QApplication.focusWidget()
-        if isinstance(focus_widget, (QTextEdit, QLineEdit)):
+        if isinstance(focus_widget, (QTextEdit, QLineEdit, QPlainTextEdit)):
             return
         idx = getattr(self.sub_editor, "current_index", -1) if hasattr(self, "sub_editor") else -1
         if 0 <= idx < len(getattr(self.sub_editor, "all_segments", [])):
@@ -2937,15 +3481,41 @@ class MainWindow(QMainWindow):
         if hasattr(self, "video_sync") and self.video_sync:
             self.video_sync.play_selected_segment()
 
+    def _on_timeline_pause_playback_requested(self):
+        vp = getattr(self, "video_player", None)
+        if vp is None:
+            return
+        if hasattr(vp, "cancel_segment_playback"):
+            vp.cancel_segment_playback(pause=True)
+        if hasattr(vp, "player") and hasattr(vp.player, "pause"):
+            vp.player.pause()
+        aux = getattr(vp, "_aux_player", None)
+        if aux is not None and hasattr(aux, "pause"):
+            aux.pause()
+
     def _get_current_playhead_ms(self) -> int:
         try:
-            if hasattr(self, "timeline_controller") and getattr(self.timeline_controller, "state_manager", None):
-                return int(self.timeline_controller.state_manager.playhead_ms)
+            if hasattr(self, "video_player") and self.video_player is not None:
+                if hasattr(self.video_player, "get_current_time_ms"):
+                    vp_pos = int(self.video_player.get_current_time_ms())
+                    if vp_pos > 0:
+                        return vp_pos
+                if hasattr(self.video_player, "player") and hasattr(self.video_player.player, "position"):
+                    vp_pos = int(self.video_player.player.position())
+                    if vp_pos > 0:
+                        return vp_pos
         except Exception:
             pass
         try:
-            if hasattr(self, "video_player") and hasattr(self.video_player, "player"):
-                return int(self.video_player.player.position())
+            if hasattr(self, "timeline_controller") and getattr(self.timeline_controller, "state_manager", None):
+                sm_pos = int(self.timeline_controller.state_manager.playhead_ms)
+                if sm_pos > 0:
+                    return sm_pos
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "timeline_widget") and self.timeline_widget is not None:
+                return max(0, int(getattr(self.timeline_widget, "_current_playhead_ms", 0) or 0))
         except Exception:
             pass
         return 0
@@ -3016,8 +3586,576 @@ class MainWindow(QMainWindow):
         collected.sort(key=lambda item: (item[0], item[1], item[2]))
         return collected
 
+    def _resolve_export_audio_filter(self) -> tuple[str | None, str]:
+        moan_filter_enabled = False
+        vp = getattr(self, "video_player", None)
+        if vp is not None and hasattr(vp, "is_moan_filter_enabled"):
+            moan_filter_enabled = bool(vp.is_moan_filter_enabled())
+        else:
+            tl = getattr(self, "timeline_widget", None)
+            tl_btn = getattr(tl, "moan_filter_button", None) if tl is not None else None
+            if tl_btn is not None and hasattr(tl_btn, "isChecked"):
+                moan_filter_enabled = bool(tl_btn.isChecked())
+            else:
+                gp = getattr(self, "generation_panel", None)
+                gp_chk = getattr(gp, "chk_moan_filter", None) if gp is not None else None
+                if gp_chk is not None and hasattr(gp_chk, "isChecked"):
+                    moan_filter_enabled = bool(gp_chk.isChecked())
+
+        audio_filter: str | None = None
+        if moan_filter_enabled:
+            from core.media.segment_audio_exporter import build_preview_moan_suppress_filter
+
+            audio_filter = build_preview_moan_suppress_filter() or None
+        filter_mode_label = "Giảm chói / Rõ thoại" if audio_filter else "âm thanh gốc"
+        return audio_filter, filter_mode_label
+
+    def _on_timeline_moan_filter_toggled(self, checked: bool):
+        from PySide6.QtCore import QSignalBlocker
+
+        enabled = bool(checked)
+        gen_panel = getattr(self, "generation_panel", None)
+        chk = getattr(gen_panel, "chk_moan_filter", None) if gen_panel is not None else None
+        if chk is not None:
+            with QSignalBlocker(chk):
+                chk.setChecked(enabled)
+        vp = getattr(self, "video_player", None)
+        if vp is not None and hasattr(vp, "set_moan_filter_enabled"):
+            vp.set_moan_filter_enabled(enabled)
+        project_service = getattr(self, "project_service", None)
+        if project_service is None and gen_panel is not None:
+            project_service = getattr(getattr(gen_panel, "generation_service", None), "project_service", None)
+        project = getattr(project_service, "current_project", None)
+        timing = getattr(getattr(project, "state", None), "timing", None)
+        if timing is not None and hasattr(timing, "moan_filter"):
+            if bool(getattr(timing, "moan_filter", False)) != enabled:
+                timing.moan_filter = enabled
+                if hasattr(project_service, "mark_dirty"):
+                    project_service.mark_dirty()
+        if hasattr(self, "_refresh_workspace_model_banner"):
+            self._refresh_workspace_model_banner()
+
+    @staticmethod
+    def _build_srt_payload_from_records(
+        records: list[tuple[int, int, int, str, list[str]]],
+    ) -> str:
+        from ui.SubEditor import ms_to_time_str
+
+        lines = []
+        for idx, (stt, start_ms, end_ms, text, warning_notes) in enumerate(records, start=1):
+            clean = "" if text == "[ Chưa có nội dung ]" else str(text or "")
+            if warning_notes:
+                header = f"[WARNING #{stt}: {' | '.join(warning_notes)}]"
+                body = f"{header}\n{clean}" if clean else header
+            else:
+                body = clean
+            lines.append(
+                f"{idx}\n{ms_to_time_str(start_ms)} --> {ms_to_time_str(end_ms)}\n{body}\n"
+            )
+        return "\n".join(lines).strip() + "\n"
+
+    def _collect_exportable_records_by_indices(
+        self,
+        indices,
+        warning_notes_map: dict[int, list[str]] | None = None,
+    ) -> list[tuple[int, int, int, str, list[str]]]:
+        from ui.SubEditor import time_str_to_ms
+
+        all_segs = getattr(getattr(self, "sub_editor", None), "all_segments", None) or []
+        notes_lookup = warning_notes_map or {}
+        collected: list[tuple[int, int, int, str, list[str]]] = []
+        seen: set[int] = set()
+        for raw_idx in indices or []:
+            idx = int(raw_idx)
+            if idx in seen or not (0 <= idx < len(all_segs)):
+                continue
+            seen.add(idx)
+            seg = all_segs[idx]
+            raw_s = seg.get("start_ms", seg.get("start", 0))
+            raw_e = seg.get("end_ms", seg.get("end", 0))
+            start_ms = (
+                int(raw_s)
+                if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool)
+                else int(time_str_to_ms(str(raw_s or "00:00:00,000")))
+            )
+            end_ms = (
+                int(raw_e)
+                if isinstance(raw_e, (int, float)) and not isinstance(raw_e, bool)
+                else int(time_str_to_ms(str(raw_e or "00:00:00,000")))
+            )
+            if 0 <= start_ms < end_ms:
+                stt = int(seg.get("stt") or (idx + 1))
+                # Always take the live text currently displayed in Editor.
+                editor_text = str(seg.get("text", "") or "")
+                if editor_text == "[ Chưa có nội dung ]":
+                    editor_text = ""
+                notes = list(notes_lookup.get(idx, []))
+                collected.append((stt, start_ms, end_ms, editor_text, notes))
+        collected.sort(key=lambda item: (item[0], item[1], item[2]))
+        return collected
+
+    def _on_export_quality_warnings_requested(self, warning_notes_map: dict):
+        from ui.toast import Toast
+
+        if not isinstance(warning_notes_map, dict) or not warning_notes_map:
+            Toast.show_info(self, "Không có câu Warning nào để xuất.")
+            return
+        records = MainWindow._collect_exportable_records_by_indices(
+            self, sorted(warning_notes_map.keys()), warning_notes_map=warning_notes_map
+        )
+        if not records:
+            Toast.show_info(self, "Không có câu Warning hợp lệ để xuất âm thanh & phụ đề.")
+            return
+        MainWindow._run_segment_audio_and_srt_export(
+            self,
+            records,
+            default_include_srt=True,
+            default_merge=False,
+            dialog_title="Xuất Audio & Subtitle (Warnings)",
+            srt_checkbox_label="Xuất kèm 1 file Subtitle tổng hợp (.srt, kèm ghi chú Warning && mốc gốc)",
+            context_label="Warning",
+            file_prefix="warning",
+        )
+
+    def _on_fix_quality_small_gaps_requested(self):
+        from core.subtitle import SubtitleQualityAnalyzer
+        from ui.toast import Toast
+
+        sub_editor = getattr(self, "sub_editor", None)
+        if not sub_editor or not getattr(sub_editor, "all_segments", None):
+            Toast.show_info(self, "Không có phụ đề để tự động sửa khoảng hở nhỏ.")
+            return
+        fixed_segments, fixed_count = SubtitleQualityAnalyzer.fix_small_gaps(sub_editor.all_segments)
+        if fixed_count == 0:
+            Toast.show_info(self, "Không có khoảng hở nhỏ (1–99ms) nào cần sửa.")
+            return
+        sub_editor.all_segments = fixed_segments
+        sub_editor.render_page()
+        sub_editor.live_edit_applied.emit(sub_editor.all_segments)
+        if getattr(self, "project_service", None):
+            self.project_service.mark_dirty()
+        if getattr(self, "quality_inspector_panel", None):
+            self.quality_inspector_panel.set_segments(sub_editor.all_segments)
+            self.quality_inspector_panel.refresh()
+        Toast.show_success(self, f"Đã tự động sửa {fixed_count} khoảng hở nhỏ (< 100ms)!")
+
+    def _get_selected_editor_indices(self) -> list[int]:
+        sub_editor = getattr(self, "sub_editor", None)
+        segments = getattr(sub_editor, "all_segments", None) if sub_editor is not None else None
+        if not sub_editor or not segments:
+            return []
+        total = len(segments)
+
+        if hasattr(self, "_get_selected_sub_indices"):
+            try:
+                delegated = sorted(
+                    {
+                        int(i)
+                        for i in (self._get_selected_sub_indices() or ())
+                        if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < total
+                    }
+                )
+                if delegated:
+                    return delegated
+            except Exception:
+                pass
+
+        # Safe fallback for lightweight test stubs without full _get_selected_sub_indices wiring
+        indices: set[int] = set()
+        sel_ctrl = getattr(self, "selection_controller", None)
+        if sel_ctrl is not None:
+            for i in getattr(sel_ctrl, "selected_indices", ()) or ():
+                if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < total:
+                    indices.add(int(i))
+        if len(indices) <= 1:
+            tl = getattr(self, "timeline_widget", None)
+            track = getattr(getattr(tl, "container", None), "track", None)
+            track_ids = set(getattr(track, "selected_ids", ()) or ())
+            if track_ids:
+                track_hits = {
+                    i
+                    for i, seg in enumerate(segments)
+                    if seg.get("id") in track_ids
+                    or str(seg.get("id") or seg.get("stt") or (i + 1)) in track_ids
+                }
+                if len(track_hits) > len(indices):
+                    indices = track_hits
+        if len(indices) <= 1:
+            for attr in ("_get_selected_source_indices", "get_selected_source_indices", "get_selected_or_current_indices"):
+                fn = getattr(sub_editor, attr, None)
+                if callable(fn):
+                    try:
+                        tbl_hits = {
+                            int(i)
+                            for i in (fn() or ())
+                            if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < total
+                        }
+                        if len(tbl_hits) > len(indices) or (not indices and tbl_hits):
+                            indices = tbl_hits
+                            break
+                    except Exception:
+                        pass
+        if not indices:
+            cur = getattr(sub_editor, "current_index", -1)
+            if isinstance(cur, int) and not isinstance(cur, bool) and 0 <= cur < total:
+                indices.add(cur)
+        return sorted(i for i in indices if 0 <= i < total)
+
+    def _resolve_active_playhead_ms(self) -> int:
+        tl = getattr(self, "timeline_widget", None)
+        if tl is not None and hasattr(tl, "_resolve_current_playhead_ms"):
+            try:
+                return int(tl._resolve_current_playhead_ms())
+            except Exception:
+                pass
+        vp = getattr(self, "video_player", None)
+        if vp is not None and hasattr(vp, "get_current_time_ms"):
+            try:
+                return max(0, int(vp.get_current_time_ms()))
+            except Exception:
+                pass
+        return 0
+
+    def _resolve_active_media_duration_ms(self) -> int:
+        vp = getattr(self, "video_player", None)
+        if vp is not None and hasattr(vp, "player") and vp.player is not None:
+            try:
+                dur = int(vp.player.duration() or 0)
+                if dur > 0:
+                    return dur
+            except Exception:
+                pass
+        tl = getattr(self, "timeline_widget", None)
+        if tl is not None:
+            return max(0, int(getattr(tl, "duration_ms", 0) or 0))
+        return 0
+
+    def _apply_synced_segments(self, updated_segments: list[dict], toast_message: str):
+        from core.subtitle.edit_timing_command import EditTimingCommand
+        from ui.toast import Toast
+
+        sub_editor = self.sub_editor
+        old_segments = getattr(sub_editor, "all_segments", None)
+        undo_mgr = getattr(self, "undo_manager", None)
+
+        used_undo = False
+        if (
+            isinstance(old_segments, list)
+            and len(old_segments) == len(updated_segments)
+            and undo_mgr is not None
+            and hasattr(undo_mgr, "undo_stack")
+            and hasattr(undo_mgr, "push")
+        ):
+            changes = []
+            for idx, (old_seg, new_seg) in enumerate(zip(old_segments, updated_segments)):
+                if (
+                    old_seg.get("start") != new_seg.get("start")
+                    or old_seg.get("end") != new_seg.get("end")
+                    or old_seg.get("start_ms") != new_seg.get("start_ms")
+                    or old_seg.get("end_ms") != new_seg.get("end_ms")
+                ):
+                    changes.append(
+                        {
+                            "index": idx,
+                            "old_start": old_seg.get("start"),
+                            "old_end": old_seg.get("end"),
+                            "new_start": new_seg.get("start"),
+                            "new_end": new_seg.get("end"),
+                        }
+                    )
+            if changes:
+                undo_mgr.push(EditTimingCommand(changes, data_provider=old_segments))
+                used_undo = True
+
+        if not used_undo:
+            sub_editor.all_segments = updated_segments
+            sub_editor.render_page()
+            sub_editor.live_edit_applied.emit(sub_editor.all_segments)
+
+        if getattr(self, "project_service", None):
+            self.project_service.mark_dirty()
+        if getattr(self, "quality_inspector_panel", None):
+            self.quality_inspector_panel.set_segments(sub_editor.all_segments)
+            self.quality_inspector_panel.refresh()
+        Toast.show_success(self, toast_message)
+
+    def _action_ripple_shift_to_playhead(self):
+        from core.subtitle.timing_sync import ripple_shift_to_playhead
+        from ui.toast import Toast
+
+        sub_editor = getattr(self, "sub_editor", None)
+        if not sub_editor or not getattr(sub_editor, "all_segments", None):
+            Toast.show_info(self, "Chưa có phụ đề để dịch mốc.")
+            return
+        selected = self._get_selected_editor_indices()
+        if not selected:
+            Toast.show_info(self, "Hãy chọn 1 câu làm mốc rồi bấm Dịch → Kim (Ctrl+Shift+J).")
+            return
+        anchor = selected[0]
+        playhead_ms = self._resolve_active_playhead_ms()
+        updated, delta_ms, count = ripple_shift_to_playhead(
+            sub_editor.all_segments,
+            anchor,
+            playhead_ms,
+            max_duration_ms=self._resolve_active_media_duration_ms(),
+        )
+        if count == 0 or delta_ms == 0:
+            Toast.show_info(self, f"Câu #{anchor + 1} đã nằm đúng vị trí Kim Playhead.")
+            return
+        self._apply_synced_segments(
+            updated,
+            f"Đã dịch dây chuyền {count} câu (từ câu #{anchor + 1}) thêm {delta_ms:+d}ms theo Kim Playhead!",
+        )
+
+    def _action_open_timing_sync_dialog(self):
+        from core.subtitle.timing_sync import (
+            extract_speech_intervals_from_peaks,
+            shift_segments,
+            snap_segments_to_speech,
+            two_point_sync,
+        )
+        from ui.dialogs.timing_sync_dialog import TimingSyncDialog
+        from ui.toast import Toast
+
+        sub_editor = getattr(self, "sub_editor", None)
+        if not sub_editor or not getattr(sub_editor, "all_segments", None):
+            Toast.show_info(self, "Chưa có phụ đề để đồng bộ Timing.")
+            return
+        tl = getattr(self, "timeline_widget", None)
+        waveform = getattr(getattr(tl, "container", None), "waveform", None)
+        peaks = getattr(waveform, "waveform_data", None)
+        has_waveform = peaks is not None and len(peaks) > 0
+        dialog = TimingSyncDialog(
+            segments=sub_editor.all_segments,
+            selected_indices=self._get_selected_editor_indices(),
+            playhead_ms=self._resolve_active_playhead_ms(),
+            has_waveform=has_waveform,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.Accepted or not dialog.result_payload:
+            return
+
+        payload = dialog.result_payload
+        mode = payload.get("mode")
+        max_dur = self._resolve_active_media_duration_ms()
+
+        if mode == "shift":
+            delta_ms = int(payload.get("delta_ms", 0))
+            scope = payload.get("scope", "all")
+            if scope == "selected":
+                updated, count = shift_segments(
+                    sub_editor.all_segments,
+                    delta_ms,
+                    indices=payload.get("selected_indices") or [],
+                    max_duration_ms=max_dur,
+                )
+            elif scope == "from_selected":
+                updated, count = shift_segments(
+                    sub_editor.all_segments,
+                    delta_ms,
+                    from_index=int(payload.get("anchor_index", 0)),
+                    max_duration_ms=max_dur,
+                )
+            else:
+                updated, count = shift_segments(
+                    sub_editor.all_segments, delta_ms, max_duration_ms=max_dur
+                )
+            if count == 0:
+                Toast.show_info(self, "Không có câu nào thay đổi mốc thời gian.")
+                return
+            self._apply_synced_segments(updated, f"Đã dịch mốc {count} câu ({delta_ms:+d}ms)!")
+
+        elif mode == "two_point":
+            try:
+                updated, scale, count = two_point_sync(
+                    sub_editor.all_segments,
+                    int(payload["idx1"]),
+                    int(payload["target1_ms"]),
+                    int(payload["idx2"]),
+                    int(payload["target2_ms"]),
+                    max_duration_ms=max_dur,
+                )
+            except ValueError as exc:
+                Toast.show_error(self, str(exc))
+                return
+            if count == 0:
+                Toast.show_info(self, "Mốc thời gian không thay đổi.")
+                return
+            self._apply_synced_segments(
+                updated,
+                f"Đã khớp 2-Point Sync cho {count} câu (tỷ lệ {scale * 100:.2f}%)!",
+            )
+
+        elif mode == "snap_vad":
+            if not has_waveform or max_dur <= 0:
+                Toast.show_warning(self, "Chưa có dữ liệu sóng âm để tự động khớp (Snap VAD).")
+                return
+            intervals = extract_speech_intervals_from_peaks(peaks, max_dur)
+            if not intervals:
+                Toast.show_warning(self, "Không nhận diện được cụm sóng âm rõ ràng trên thanh Waveform.")
+                return
+            target_idx = (
+                payload.get("selected_indices")
+                if payload.get("scope") == "selected"
+                else None
+            )
+            updated, count = snap_segments_to_speech(
+                sub_editor.all_segments,
+                intervals,
+                indices=target_idx,
+                max_shift_ms=int(payload.get("max_shift_ms", 400)),
+                min_gap_ms=int(payload.get("min_gap_ms", 20)),
+            )
+            if count == 0:
+                Toast.show_info(self, "Các câu đã bám sát sóng âm hoặc ngoài biên dịch cho phép.")
+                return
+            self._apply_synced_segments(updated, f"Đã tự động Snap {count} câu bám sát sóng âm!")
+
     def _on_export_segment_audio_requested(self):
-        from PySide6.QtWidgets import QFileDialog, QInputDialog, QProgressDialog
+        from ui.toast import Toast
+
+        indices = (
+            self._get_selected_sub_indices()
+            if hasattr(self, "_get_selected_sub_indices")
+            else []
+        )
+        records = MainWindow._collect_exportable_records_by_indices(self, indices)
+        if not records:
+            legacy = (
+                self._collect_exportable_segments()
+                if hasattr(self, "_collect_exportable_segments")
+                else []
+            )
+            records = [(stt, s_ms, e_ms, "", []) for stt, s_ms, e_ms in legacy]
+        if not records:
+            Toast.show_info(self, "Chưa chọn đoạn phụ đề hợp lệ để xuất âm thanh.")
+            return
+        MainWindow._run_segment_audio_and_srt_export(
+            self,
+            records,
+            default_include_srt=True,
+            default_merge=False,
+            dialog_title="Xuất Audio & Subtitle",
+            srt_checkbox_label="Xuất kèm 1 file Subtitle tổng hợp (.srt, giữ mốc gốc)",
+        )
+
+    @staticmethod
+    def _collect_inter_segment_gap_spans(
+        sub_records: list[tuple[int, int, int, str, list[str]]],
+        *,
+        min_gap_ms: int = 1,
+    ) -> list[tuple[int, int, int, int]]:
+        ordered = sorted(sub_records, key=lambda r: (int(r[1]), int(r[2]), int(r[0])))
+        if len(ordered) < 2:
+            return []
+        threshold = max(1, int(min_gap_ms))
+        spans: list[tuple[int, int, int, int]] = []
+        cur_stt = max(1, int(ordered[0][0]))
+        cur_start = int(ordered[0][1])
+        cur_end = max(cur_start, int(ordered[0][2]))
+        for stt_b, s_b, e_b, _t_b, _n_b in ordered[1:]:
+            b_stt = max(1, int(stt_b))
+            b_start = int(s_b)
+            b_end = max(b_start, int(e_b))
+            if b_start <= cur_end:
+                if b_end >= cur_end:
+                    cur_end = b_end
+                    cur_stt = b_stt
+            else:
+                if b_start - cur_end >= threshold:
+                    spans.append((cur_stt, b_stt, cur_end, b_start))
+                cur_stt = b_stt
+                cur_end = b_end
+        return spans
+
+    @staticmethod
+    def _collect_inter_segment_gap_records(
+        sub_records: list[tuple[int, int, int, str, list[str]]],
+        *,
+        min_gap_ms: int = 1,
+    ) -> list[tuple[int, int, int, str, list[str]]]:
+        spans = MainWindow._collect_inter_segment_gap_spans(sub_records, min_gap_ms=min_gap_ms)
+        gaps: list[tuple[int, int, int, str, list[str]]] = []
+        used_stts: set[int] = set()
+        next_fallback = 1
+        for stt_a, _stt_b, gap_start, gap_end in spans:
+            gap_stt = max(1, int(stt_a))
+            if gap_stt in used_stts:
+                while next_fallback in used_stts:
+                    next_fallback += 1
+                gap_stt = next_fallback
+            used_stts.add(gap_stt)
+            next_fallback = max(next_fallback, gap_stt + 1)
+            gaps.append((gap_stt, int(gap_start), int(gap_end), "", []))
+        return gaps
+
+    def _on_export_inter_segment_gap_audio_requested(self):
+        from ui.toast import Toast
+
+        indices = (
+            self._get_selected_sub_indices()
+            if hasattr(self, "_get_selected_sub_indices")
+            else []
+        )
+        sub_records = MainWindow._collect_exportable_records_by_indices(self, indices)
+        if not sub_records:
+            legacy = (
+                self._collect_exportable_segments()
+                if hasattr(self, "_collect_exportable_segments")
+                else []
+            )
+            sub_records = [(stt, s_ms, e_ms, "", []) for stt, s_ms, e_ms in legacy]
+        if len(sub_records) < 2:
+            Toast.show_info(
+                self, "Hãy chọn ít nhất 2 đoạn phụ đề để xuất khoảng âm thanh ở giữa."
+            )
+            return
+
+        ordered_subs = sorted(sub_records, key=lambda r: (r[1], r[2], r[0]))
+        gap_spans = MainWindow._collect_inter_segment_gap_spans(ordered_subs)
+        gap_records = MainWindow._collect_inter_segment_gap_records(ordered_subs)
+        if not gap_records or not gap_spans:
+            Toast.show_info(
+                self,
+                "Các đoạn phụ đề đã chọn nối sát hoặc chồng nhau, không có khoảng trống để xuất.",
+            )
+            return
+
+        MainWindow._run_segment_audio_and_srt_export(
+            self,
+            gap_records,
+            default_include_srt=False,
+            show_srt_option=False,
+            default_merge=False,
+            dialog_title="Xuất Audio khoảng trống",
+            summary_prefix=f"Xuất {len(gap_records)} khoảng trống giữa {len(ordered_subs)} đoạn sub đã chọn",
+            merge_mode_label="Gộp thành 1 file theo thứ tự",
+            context_label="khoảng trống",
+            file_prefix="gap",
+            merged_stts=[ordered_subs[0][0], ordered_subs[-1][0]],
+            merge_transition_tick=False,
+            merge_gap_spans=gap_spans,
+        )
+
+    def _run_segment_audio_and_srt_export(
+        self,
+        records: list[tuple[int, int, int, str, list[str]]],
+        *,
+        default_include_srt: bool = True,
+        show_srt_option: bool = True,
+        default_merge: bool = False,
+        dialog_title: str = "Xuất Audio & Subtitle",
+        srt_checkbox_label: str = "Xuất kèm 1 file Subtitle tổng hợp (.srt, giữ mốc gốc)",
+        summary_prefix: str = "",
+        merge_mode_label: str = "Gộp thành 1 file theo STT",
+        context_label: str = "",
+        file_prefix: str = "merged",
+        merged_stts: list[int] | None = None,
+        continuous_timeline: bool = False,
+        merge_transition_tick: bool = False,
+        merge_gap_spans: list[tuple[int, int, int, int]] | None = None,
+    ):
+        from PySide6.QtWidgets import QDialog, QFileDialog, QProgressDialog, QWidget
         from core.media.segment_audio_exporter import (
             AudioExportItem,
             DEFAULT_EDGE_FADE_MS,
@@ -3026,6 +4164,7 @@ class MainWindow(QMainWindow):
             format_merged_audio_filename,
             format_segment_audio_filename,
         )
+        from ui.dialogs.segment_audio_export_dialog import SegmentAudioExportDialog
         from ui.toast import Toast
 
         worker = getattr(self, "_audio_export_worker", None)
@@ -3038,30 +4177,109 @@ class MainWindow(QMainWindow):
             Toast.show_warning(self, "Không tìm thấy tệp video nguồn để xuất âm thanh.")
             return
 
-        selected = self._collect_exportable_segments()
+        selected = [(stt, s_ms, e_ms) for stt, s_ms, e_ms, _txt, _notes in records]
+        source_records = list(records)
+        continuous_origin_ms = None
+        if continuous_timeline and selected:
+            continuous_origin_ms = min(s for _, s, _ in selected)
+            continuous_end_ms = max(e for _, _, e in selected)
+            merged_stts = [stt for stt, _, _ in selected]
+            selected = [(selected[0][0], continuous_origin_ms, continuous_end_ms)]
+            records = [(stt, s-continuous_origin_ms, e-continuous_origin_ms, txt, notes)
+                       for stt, s, e, txt, notes in source_records]
         if not selected:
             Toast.show_info(self, "Chưa chọn đoạn phụ đề hợp lệ để xuất âm thanh.")
             return
 
+        moan_filter_enabled = False
+        vp = getattr(self, "video_player", None)
+        if vp is not None and hasattr(vp, "is_moan_filter_enabled"):
+            moan_filter_enabled = bool(vp.is_moan_filter_enabled())
+        else:
+            tl = getattr(self, "timeline_widget", None)
+            tl_btn = getattr(tl, "moan_filter_button", None) if tl is not None else None
+            if tl_btn is not None and hasattr(tl_btn, "isChecked"):
+                moan_filter_enabled = bool(tl_btn.isChecked())
+            else:
+                gp = getattr(self, "generation_panel", None)
+                gp_chk = getattr(gp, "chk_moan_filter", None) if gp is not None else None
+                if gp_chk is not None and hasattr(gp_chk, "isChecked"):
+                    moan_filter_enabled = bool(gp_chk.isChecked())
+
+        audio_filter: str | None = None
+        if moan_filter_enabled:
+            from core.media.segment_audio_exporter import build_preview_moan_suppress_filter
+
+            audio_filter = build_preview_moan_suppress_filter() or None
+        filter_mode_label = "Giảm chói / Rõ thoại" if audio_filter else "âm thanh gốc"
+
+        parent_widget = self if isinstance(self, QWidget) else None
+        summary_text = (
+            f"{summary_prefix} · Chế độ âm thanh: {filter_mode_label}"
+            if summary_prefix
+            else None
+        )
+        opts_dlg = SegmentAudioExportDialog(
+            len(selected),
+            filter_mode_label=filter_mode_label,
+            default_include_srt=default_include_srt,
+            default_merge=default_merge,
+            title=dialog_title,
+            srt_checkbox_label=srt_checkbox_label,
+            show_srt_option=show_srt_option,
+            show_gap_option=(not continuous_timeline and show_srt_option),
+            summary_text=summary_text,
+            merge_mode_label=merge_mode_label,
+            parent=parent_widget,
+        )
+        if opts_dlg.exec() != QDialog.Accepted:
+            return
+        opts = opts_dlg.get_options()
+        fmt = opts["audio_format"]
+        is_merge = bool(opts["merge"]) and len(selected) > 1
+        export_gaps = (
+            bool(
+                opts.get("export_gaps")
+                or (hasattr(opts_dlg, "is_export_gaps_checked") and opts_dlg.is_export_gaps_checked())
+            )
+            and len(selected) > 1
+            and not continuous_timeline
+        )
+        merge_gap_ms = int(opts.get("merge_gap_ms", DEFAULT_MERGE_GAP_MS))
+        include_srt = bool(opts.get("include_srt", False)) and bool(show_srt_option)
+
+        last_dir = getattr(self, "_last_audio_export_dir", "")
         default_dir = (
-            self._last_audio_export_dir
-            if self._last_audio_export_dir and os.path.isdir(self._last_audio_export_dir)
+            last_dir
+            if last_dir and os.path.isdir(last_dir)
             else os.path.dirname(video_path)
         )
         export_items: list[AudioExportItem] = []
         merge_output_path: str | None = None
-        merge_format = "wav"
-        merge_gap_ms = DEFAULT_MERGE_GAP_MS
+        merge_format = fmt
         merge_edge_fade_ms = DEFAULT_EDGE_FADE_MS
+        combined_srt_path: str | None = None
+        extra_gap_items: list[tuple[int, int, int]] = []
+        extra_gap_output_path: str | None = None
+        tag = f" {context_label}" if context_label else ""
+        srt_tag = " + SRT" if include_srt else ""
+        filters = (
+            "MP3 Audio (*.mp3);;WAV Audio (*.wav)"
+            if fmt == "mp3"
+            else "WAV Audio (*.wav);;MP3 Audio (*.mp3)"
+        )
+
+        export_prefix = "" if (not file_prefix or file_prefix == "merged") else str(file_prefix).strip()
 
         if len(selected) == 1:
             stt, start_ms, end_ms = selected[0]
-            default_name = format_segment_audio_filename(stt, start_ms, end_ms, "wav")
+            name_stts = merged_stts if merged_stts else [stt]
+            default_name = format_merged_audio_filename(name_stts, fmt, prefix=export_prefix)
             save_path, selected_filter = QFileDialog.getSaveFileName(
-                self,
-                "Xuất đoạn âm thanh",
+                parent_widget,
+                f"Xuất đoạn âm thanh{tag}{srt_tag} ({filter_mode_label})",
                 os.path.join(default_dir, default_name),
-                "WAV Audio (*.wav);;MP3 Audio (*.mp3)",
+                filters,
             )
             if not save_path:
                 return
@@ -3076,108 +4294,121 @@ class MainWindow(QMainWindow):
                 save_path = f"{save_path}.wav"
             self._last_audio_export_dir = os.path.dirname(save_path)
             export_items.append(AudioExportItem(stt, start_ms, end_ms, save_path, fmt))
-        else:
-            mode_options = [
-                "Xuất từng đoạn riêng (.wav)",
-                "Xuất từng đoạn riêng (.mp3)",
-                "Gộp thành 1 file theo STT (.wav)",
-                "Gộp thành 1 file theo STT (.mp3)",
-            ]
-            choice, ok = QInputDialog.getItem(
-                self,
-                "Chọn kiểu xuất âm thanh",
-                f"Xuất {len(selected)} đoạn âm thanh (theo thứ tự STT, giữ âm thanh gốc):",
-                mode_options,
-                0,
-                False,
+            if include_srt:
+                combined_srt_path = f"{os.path.splitext(save_path)[0]}.srt"
+        elif is_merge:
+            name_stts = merged_stts if merged_stts else [s[0] for s in selected]
+            default_name = format_merged_audio_filename(name_stts, fmt, prefix=export_prefix)
+            save_path, selected_filter = QFileDialog.getSaveFileName(
+                parent_widget,
+                f"Gộp & xuất {len(selected)} đoạn{tag}{srt_tag} theo STT ({filter_mode_label})",
+                os.path.join(default_dir, default_name),
+                filters,
             )
-            if not ok:
+            if not save_path:
                 return
-            fmt = "mp3" if ".mp3" in choice.lower() else "wav"
-            is_merge = "gộp" in choice.lower()
-            if is_merge:
-                gap_val, gap_ok = QInputDialog.getInt(
-                    self,
-                    "Khoảng nghỉ giữa các đoạn",
-                    f"Khoảng nghỉ im lặng giữa các đoạn (ms, 0 = nối sát; tự thêm fade nhẹ {DEFAULT_EDGE_FADE_MS}ms chống tách tiếng):",
-                    DEFAULT_MERGE_GAP_MS,
-                    0,
-                    5000,
-                    100,
-                )
-                if not gap_ok:
-                    return
-                merge_gap_ms = int(gap_val)
-                default_name = format_merged_audio_filename([s[0] for s in selected], fmt)
-                filters = (
-                    "MP3 Audio (*.mp3);;WAV Audio (*.wav)"
-                    if fmt == "mp3"
-                    else "WAV Audio (*.wav);;MP3 Audio (*.mp3)"
-                )
-                save_path, selected_filter = QFileDialog.getSaveFileName(
-                    self,
-                    f"Gộp & xuất {len(selected)} đoạn âm thanh theo STT",
-                    os.path.join(default_dir, default_name),
-                    filters,
-                )
-                if not save_path:
-                    return
-                ext = os.path.splitext(save_path)[1].lstrip(".").lower()
-                if ext in ("wav", "mp3"):
-                    fmt = ext
-                elif "mp3" in (selected_filter or "").lower():
-                    fmt = "mp3"
-                    save_path = f"{save_path}.mp3"
-                else:
-                    fmt = "wav"
-                    save_path = f"{save_path}.wav"
-                self._last_audio_export_dir = os.path.dirname(save_path)
-                merge_output_path = save_path
-                merge_format = fmt
-                for stt, start_ms, end_ms in selected:
-                    export_items.append(AudioExportItem(stt, start_ms, end_ms, save_path, fmt))
+            ext = os.path.splitext(save_path)[1].lstrip(".").lower()
+            if ext in ("wav", "mp3"):
+                fmt = ext
+            elif "mp3" in (selected_filter or "").lower():
+                fmt = "mp3"
+                save_path = f"{save_path}.mp3"
             else:
-                out_dir = QFileDialog.getExistingDirectory(
-                    self,
-                    f"Chọn thư mục lưu {len(selected)} đoạn âm thanh (.{fmt})",
-                    default_dir,
+                fmt = "wav"
+                save_path = f"{save_path}.wav"
+            self._last_audio_export_dir = os.path.dirname(save_path)
+            merge_output_path = save_path
+            merge_format = fmt
+            for stt, start_ms, end_ms in selected:
+                export_items.append(AudioExportItem(stt, start_ms, end_ms, save_path, fmt))
+            if include_srt:
+                combined_srt_path = f"{os.path.splitext(save_path)[0]}.srt"
+            if export_gaps:
+                gap_spans = MainWindow._collect_inter_segment_gap_spans(source_records)
+                if gap_spans:
+                    extra_gap_items = gap_spans
+                    extra_gap_output_path = os.path.join(
+                        os.path.dirname(save_path),
+                        f"gap_{os.path.basename(save_path)}",
+                    )
+        else:
+            out_dir = QFileDialog.getExistingDirectory(
+                parent_widget,
+                f"Chọn thư mục lưu {len(selected)} đoạn{tag} (.{fmt}{srt_tag.lower()}, {filter_mode_label})",
+                default_dir,
+            )
+            if not out_dir:
+                return
+            self._last_audio_export_dir = out_dir
+            for stt, start_ms, end_ms in selected:
+                fname = format_segment_audio_filename(stt, start_ms, end_ms, fmt)
+                if export_prefix:
+                    fname = f"{export_prefix}_{fname}"
+                export_items.append(
+                    AudioExportItem(stt, start_ms, end_ms, os.path.join(out_dir, fname), fmt)
                 )
-                if not out_dir:
-                    return
-                self._last_audio_export_dir = out_dir
-                for stt, start_ms, end_ms in selected:
-                    fname = format_segment_audio_filename(stt, start_ms, end_ms, fmt)
-                    export_items.append(
-                        AudioExportItem(stt, start_ms, end_ms, os.path.join(out_dir, fname), fmt)
+            if include_srt:
+                srt_base = os.path.splitext(
+                    format_merged_audio_filename([s[0] for s in selected], fmt, prefix=export_prefix)
+                )[0]
+                combined_srt_path = os.path.join(out_dir, f"{srt_base}.srt")
+            if export_gaps:
+                gap_spans = MainWindow._collect_inter_segment_gap_spans(source_records)
+                if gap_spans:
+                    extra_gap_items = gap_spans
+                    extra_gap_output_path = os.path.join(
+                        out_dir,
+                        format_merged_audio_filename([s[0] for s in selected], fmt, prefix="gap"),
                     )
 
         progress = None
         if len(export_items) > 1:
             total_steps = len(export_items) + 1 if merge_output_path else len(export_items)
             init_label = (
-                f"Đang cắt & gộp 0/{len(export_items)} đoạn theo STT..."
+                f"Đang cắt & gộp 0/{len(export_items)} đoạn{tag} theo STT ({filter_mode_label})..."
                 if merge_output_path
-                else f"Đang xuất 0/{len(export_items)} đoạn âm thanh..."
+                else f"Đang xuất 0/{len(export_items)} đoạn{tag} ({filter_mode_label})..."
             )
-            progress = QProgressDialog(init_label, "Hủy", 0, total_steps, self)
-            progress.setWindowTitle("Xuất đoạn âm thanh")
+            progress = QProgressDialog(init_label, "Hủy", 0, total_steps, parent_widget)
+            progress.setWindowTitle(f"Xuất đoạn âm thanh{tag}{srt_tag}")
             progress.setWindowModality(Qt.WindowModal)
             progress.setMinimumDuration(0)
             progress.setAutoClose(False)
             progress.setAutoReset(False)
+            from ui.widgets.smooth_progress_bar import SmoothProgressBar
+            SmoothProgressBar.attach_to_dialog(progress, height=16, text_visible=False)
             progress.show()
 
         if hasattr(self, "timeline_widget") and hasattr(self.timeline_widget, "export_audio_button"):
             self.timeline_widget.export_audio_button.setEnabled(False)
 
+        worker_kwargs = {
+            "parent": parent_widget,
+            "merge_output_path": merge_output_path,
+            "merge_format": merge_format,
+            "merge_gap_ms": merge_gap_ms,
+            "merge_edge_fade_ms": merge_edge_fade_ms,
+            "audio_filter": audio_filter,
+        }
+        if extra_gap_items and extra_gap_output_path:
+            worker_kwargs["extra_gap_items"] = extra_gap_items
+            worker_kwargs["extra_gap_output_path"] = extra_gap_output_path
+        if merge_transition_tick and merge_output_path:
+            worker_kwargs["merge_transition_tick"] = True
+        if merge_gap_spans and merge_output_path:
+            worker_kwargs["merge_gap_spans"] = merge_gap_spans
+        if hasattr(self, "_resolve_active_media_duration_ms"):
+            try:
+                dur_ms = int(self._resolve_active_media_duration_ms() or 0)
+                if dur_ms > 0:
+                    worker_kwargs["video_duration_ms"] = dur_ms
+            except (TypeError, ValueError):
+                pass
+
         worker = SegmentAudioExportWorker(
             video_path,
             export_items,
-            parent=self,
-            merge_output_path=merge_output_path,
-            merge_format=merge_format,
-            merge_gap_ms=merge_gap_ms,
-            merge_edge_fade_ms=merge_edge_fade_ms,
+            **worker_kwargs,
         )
         self._audio_export_worker = worker
 
@@ -3203,15 +4434,50 @@ class MainWindow(QMainWindow):
             was_cancelled = getattr(worker, "_is_cancelled", False)
             if was_cancelled:
                 Toast.show_info(self, f"Đã hủy xuất âm thanh (đã lưu {len(paths)} tệp).")
-            elif merge_output_path and paths:
+                return
+            srt_name = ""
+            if include_srt and combined_srt_path and paths:
+                try:
+                    from core.runtime.file_utils import atomic_save_text
+
+                    atomic_save_text(
+                        combined_srt_path,
+                        MainWindow._build_srt_payload_from_records(records),
+                    )
+                    srt_name = os.path.basename(combined_srt_path)
+                except OSError as exc:
+                    Toast.show_error(self, f"Đã xuất audio nhưng lỗi khi lưu SRT: {exc}")
+                    return
+
+            map_paths = [p for p in paths if p and str(p).endswith("_map.txt")]
+            gap_prefix = ""
+            if extra_gap_output_path:
+                gap_base_no_ext = os.path.splitext(extra_gap_output_path)[0]
+                gap_prefix = f"{gap_base_no_ext}_@"
+            gap_paths = [
+                p for p in paths
+                if p and extra_gap_output_path and (p == extra_gap_output_path or str(p).startswith(gap_prefix))
+            ]
+            audio_paths = [p for p in paths if p and p not in map_paths and p not in gap_paths]
+            gap_name = os.path.basename(gap_paths[0]) if gap_paths else ""
+            map_names = [os.path.basename(p) for p in map_paths]
+            extras = [x for x in (gap_name, *map_names, srt_name) if x]
+            extra = (" + " + " + ".join(extras)) if extras else ""
+            if merge_output_path and audio_paths:
                 Toast.show_success(
                     self,
-                    f"Đã gộp và xuất {len(selected)} đoạn theo STT: {os.path.basename(paths[0])}",
+                    f"Đã gộp và xuất {len(selected)} đoạn{tag} theo STT ({filter_mode_label}): {os.path.basename(audio_paths[0])}{extra}",
                 )
-            elif len(paths) == 1:
-                Toast.show_success(self, f"Đã xuất âm thanh: {os.path.basename(paths[0])}")
-            elif paths:
-                Toast.show_success(self, f"Đã xuất {len(paths)} đoạn âm thanh vào thư mục đã chọn.")
+            elif len(audio_paths) == 1:
+                Toast.show_success(
+                    self,
+                    f"Đã xuất âm thanh{tag} ({filter_mode_label}): {os.path.basename(audio_paths[0])}{extra}",
+                )
+            elif audio_paths:
+                Toast.show_success(
+                    self,
+                    f"Đã xuất {len(audio_paths)} đoạn âm thanh{tag}{extra} ({filter_mode_label}) vào thư mục đã chọn.",
+                )
 
         def _on_error(err: str):
             Toast.show_warning(self, f"Lỗi xuất âm thanh: {err}")
@@ -3276,16 +4542,22 @@ class MainWindow(QMainWindow):
             )
 
     def toggle_pip_video(self):
-        """Bật / Tắt cửa sổ xem trước video tách rời PiP (FR-07)."""
+        """Bật / Tắt cửa sổ xem trước video tách rời PiP (FR-07; chỉ cho phép trong WORKSPACE mode)."""
         if not hasattr(self, "pip_window") or self.pip_window is None:
             return
         if self.pip_window.isVisible():
             self.dock_pip_video()
         else:
+            coord = getattr(self, "playback_coordinator", None)
+            if coord is not None and not coord.is_workspace_mode():
+                return
             self.detach_pip_video()
 
     def detach_pip_video(self):
         """Tách video ra cửa sổ PiP độc lập và thay thế vùng xem trước bằng Placeholder Widget (FR-07 FINDING-PHASE3-001)."""
+        coord = getattr(self, "playback_coordinator", None)
+        if coord is not None and not coord.is_workspace_mode():
+            return
         if not hasattr(self, "top_horizontal_splitter") or not hasattr(self, "video_player"):
             return
         if hasattr(self, "video_stack") and hasattr(self, "pip_placeholder"):
@@ -3312,6 +4584,23 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, event):
         try:
+            if (
+                event.type() in (QEvent.DragEnter, QEvent.DragMove, QEvent.Drop)
+                and obj is not self
+                and hasattr(obj, "window")
+                and obj.window() is self
+            ):
+                srt_paths = self._extract_dropped_srt_paths(event.mimeData())
+                if srt_paths:
+                    event.acceptProposedAction()
+                    if event.type() == QEvent.Drop:
+                        try:
+                            self._handle_dropped_srt_paths(srt_paths)
+                        except Exception as drop_exc:
+                            if hasattr(self, "append_log"):
+                                self.append_log(f"[SRT Drop] Lỗi khi nạp file SRT kéo thả: {drop_exc}")
+                            Toast.show_error(self, f"Lỗi khi nạp file SRT kéo thả: {drop_exc}")
+                    return True
             if event.type() == QEvent.MouseMove:
                 if hasattr(self, "spotlight_overlay") and self.spotlight_overlay:
                     g_pos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
@@ -3320,19 +4609,37 @@ class MainWindow(QMainWindow):
                 if hasattr(self, "spotlight_overlay") and self.spotlight_overlay:
                     self.spotlight_overlay.clear_cursor_pos()
             if event.type() == QEvent.KeyPress and (not hasattr(self, "isActiveWindow") or self.isActiveWindow()):
-                # Phím tắt toàn cục Ctrl + P bật/tắt PiP Video (FR-07)
+                # Phím tắt toàn cục Ctrl + P bật/tắt PiP Video (chỉ cho phép ở Studio Workspace)
                 if event.modifiers() == Qt.ControlModifier and event.key() == Qt.Key_P:
-                    self.toggle_pip_video()
+                    coord = getattr(self, "playback_coordinator", None)
+                    if coord is None or coord.is_workspace_mode():
+                        self.toggle_pip_video()
                     return True
+                cur_stack_idx = self.stack.currentIndex() if hasattr(self, "stack") else -1
+                focus_widget = QApplication.focusWidget()
+                is_typing = isinstance(focus_widget, (QTextEdit, QLineEdit, QPlainTextEdit)) or (
+                    focus_widget is not None and "QuickWidget" in focus_widget.metaObject().className()
+                )
+                # Chế độ REVIEW (stack index 6): Space điều khiển ReviewPlaylistController khi phiên đang active
+                if cur_stack_idx == 6:
+                    if not is_typing and event.key() == Qt.Key_Space:
+                        if (
+                            hasattr(self, "_has_valid_review_activation")
+                            and self._has_valid_review_activation()
+                            and hasattr(self, "review_playlist_controller")
+                            and self.review_playlist_controller
+                        ):
+                            self.review_playlist_controller.toggle_play_pause()
+                        return True
                 # AUD-UX-002: Chỉ bắt phím tắt điều khiển Playback/SubEditor khi người dùng ĐANG Ở TAB 1 (Video Workspace)
-                if hasattr(self, "stack") and self.stack.currentIndex() == 1:
-                    focus_widget = QApplication.focusWidget()
-                    is_typing = isinstance(focus_widget, (QTextEdit, QLineEdit, QPlainTextEdit)) or (
-                        focus_widget is not None and "QuickWidget" in focus_widget.metaObject().className()
-                    )
+                elif cur_stack_idx == 1:
                     if not is_typing:
                         if event.key() == Qt.Key_Space:
-                            if hasattr(self, "video_player") and self.video_player:
+                            if (
+                                self._is_workspace_mode_active()
+                                and hasattr(self, "video_player")
+                                and self.video_player
+                            ):
                                 self.video_player.toggle_playback()
                             return True
                         if event.key() == Qt.Key_Delete:
@@ -3359,6 +4666,8 @@ class MainWindow(QMainWindow):
             return super().eventFilter(obj, event)
         except Exception as e:
             # AC-06: Exception Shielding - tuyệt đối không để exception thoát ra Qt C++ event loop
+            import logging
+            logging.getLogger(__name__).debug("MainWindow.eventFilter suppressed exception: %s", e, exc_info=True)
             return False
 
     def create_nav_button(self, text_or_icon, tooltip_or_index, page_index=None):
@@ -3382,9 +4691,6 @@ class MainWindow(QMainWindow):
         btn.clicked.connect(lambda checked=False, p=idx: self.switch_page(p))
         self.nav_btns[idx] = btn
         return btn
-
-    def _start_tour_from_help(self, guide_id):
-        return bool(self.tour_engine.start(guide_id))
 
     def _check_tour_precondition(self, precondition):
         if precondition == "PROJECT_OPEN":
@@ -3453,30 +4759,13 @@ class MainWindow(QMainWindow):
         )
         dialog.exec()
 
-    
-    def toggle_theme(self):
-        if not hasattr(self, "is_liquid_theme"):
-            self.is_liquid_theme = False
-        
-        from ui.theme import Theme
-        self.is_liquid_theme = not self.is_liquid_theme
-        
-        if self.is_liquid_theme:
-            self.setStyleSheet(Theme.get_liquid_stylesheet())
-            self.btn_theme.setIcon(get_icon("sliders", "#818CF8", 16))
-            self.append_log("Đã chuyển sang giao diện Studio Slate")
-        else:
-            self.setStyleSheet(Theme.get_global_stylesheet())
-            self.btn_theme.setIcon(get_icon("sliders", "#94A3B8", 16))
-            self.append_log("Đã chuyển sang giao diện Zen Mặc định")
-
     def _on_nav_tab_changed(self, tab_id: int):
         """Alias to switch page by navigation tab ID."""
         self.switch_page(tab_id)
 
     def switch_page(self, original_index, animate: bool = True):
-        # Tương thích ngược dự án cũ lưu tab Dịch thuật (8) / AI Agent (9) -> chuyển êm về Studio Workspace (1)
-        if original_index in (8, 9):
+        # Tương thích ngược dự án cũ lưu tab đã gỡ (Kiểm âm=7, Dịch thuật=8, AI Agent=9) -> chuyển êm về Studio Workspace (1)
+        if original_index in (7, 8, 9):
             original_index = 1
         self._active_nav_index = original_index
         if original_index == 0 and hasattr(self, "page_dashboard") and hasattr(self.page_dashboard, "refresh_recent_projects"):
@@ -3484,21 +4773,48 @@ class MainWindow(QMainWindow):
         if original_index == 5 and hasattr(self, "page_export") and hasattr(self, "queue_mgr") and self.queue_mgr.active_vid:
             if hasattr(self.page_export, "out_edit") and not self.page_export.out_edit.text().strip():
                 self.page_export.out_edit.setText(os.path.dirname(self.queue_mgr.active_vid))
-        if original_index in (6, 7) and hasattr(self, "page_help"):
-            self.page_help.refresh()
 
         NAV_TO_STACK = {
-            0: 0,  # Dashboard
-            1: 1,  # Workspace
-            2: 2,  # Queue
-            3: 2,  # Queue & Output
-            4: 3,  # Draft Center
-            5: 4,  # Export Center
-            6: 5,  # Settings Center
-            7: 6,  # Help Center
+            0: 0,   # Dashboard
+            1: 1,   # Workspace
+            2: 2,   # Queue
+            3: 2,   # Queue & Output
+            4: 3,   # Draft Center (ẩn khỏi Sidebar)
+            5: 4,   # Export Center
+            6: 5,   # Settings Center
+            10: 6,  # Subtitle Final Review V1.1
         }
         target_stack_index = NAV_TO_STACK.get(original_index, min(original_index, 6))
-        self.stack.setCurrentIndex(target_stack_index, duration=180 if animate else 0)
+        prev_stack_index = self.stack.currentIndex() if hasattr(self, "stack") else -1
+
+        # Exclusive Lease Ownership (V1.3): chuyển tab KHÔNG cướp hoặc hủy lease của Review;
+        # chỉ điều chỉnh transport visibility (hiện -> active mode paused, ẩn -> NONE paused).
+        coord = getattr(self, "playback_coordinator", None)
+        involves_player_host = (
+            prev_stack_index in (1, 6) or target_stack_index in (1, 6)
+        )
+        effective_duration = 0 if (not animate or involves_player_host) else 180
+
+        has_valid_review = bool(
+            getattr(self, "_arming_review_activation", False)
+            or (
+                hasattr(self, "_has_valid_review_activation")
+                and self._has_valid_review_activation()
+            )
+        )
+        if prev_stack_index == 6 and target_stack_index != 6 and has_valid_review:
+            review_page = getattr(self, "page_subtitle_review", None)
+            if review_page is not None and hasattr(review_page, "_cursor_save_timer") and review_page._cursor_save_timer.isActive():
+                self._persist_review_sidecar_if_possible(user_initiated=True, notify_on_error=False)
+        if coord is not None:
+            if coord.is_review_owner() and has_valid_review:
+                coord.set_owner_visible(target_stack_index == 6)
+            elif coord.is_review_owner() and not has_valid_review:
+                coord.release_review_lease(workspace_visible=(target_stack_index == 1))
+            else:
+                coord.set_owner_visible(target_stack_index == 1)
+
+        self.stack.setCurrentIndex(target_stack_index, duration=effective_duration)
         if hasattr(self, "spotlight_overlay") and self.spotlight_overlay:
             self.spotlight_overlay.raise_()
         
@@ -3507,6 +4823,33 @@ class MainWindow(QMainWindow):
 
         if target_stack_index == 4:
             self._sync_translation_batch_ui()
+            self._refresh_export_qc_warning()
+
+        if target_stack_index == 6:
+            if getattr(self, "_arming_review_activation", False):
+                self._suppress_next_review_sync = False
+            elif hasattr(self, "_has_valid_review_activation") and self._has_valid_review_activation():
+                self._suppress_next_review_sync = False
+                self._reconcile_review_qc_state(save_sidecar=False)
+                if hasattr(self, "page_subtitle_review") and hasattr(self.page_subtitle_review, "sync_player_surface_state"):
+                    self.page_subtitle_review.sync_player_surface_state()
+            elif getattr(self, "_pending_review_restore", None) and hasattr(self, "_try_complete_pending_review_restore"):
+                self._suppress_next_review_sync = False
+                self._try_complete_pending_review_restore()
+            else:
+                self._deactivate_review_session(clear_playlist=True, reset_coordinator_review_ctx=True)
+                self._reconcile_review_qc_state(save_sidecar=False)
+        if hasattr(self, "_sync_workspace_player_lock_ui"):
+            self._sync_workspace_player_lock_ui()
+
+        # A saved, already-completed pending queue can be reopened from an old
+        # build. Recheck only that specific session after navigation settles.
+        if target_stack_index == 6 and not getattr(self, "_arming_review_activation", False):
+            page = getattr(self, "page_subtitle_review", None)
+            act = getattr(self, "_review_activation", None)
+            if page is not None and act is not None and page.is_mode_a_queue_completed():
+                QTimer.singleShot(0, lambda a=act: self._on_review_completion_requested()
+                                  if getattr(self, "_review_activation", None) is a else None)
 
         # Quản lý Ẩn/Hiện Global Output Bar
         if hasattr(self, 'bottom_frame'):
@@ -3576,9 +4919,7 @@ class MainWindow(QMainWindow):
             4: "Draft Center",
             5: "Export Center",
             6: "Settings",
-            7: "Help",
-            8: "Dịch thuật AI",
-            9: "Phòng Điều Hành AI Agent",
+            10: "Rà soát phụ đề",
         }
         if hasattr(self, 'lbl_page_title'):
             title = PAGE_TITLES.get(original_index)
@@ -3601,6 +4942,1290 @@ class MainWindow(QMainWindow):
                     atomic_save_json(ws_file, ws_data)
             except Exception:
                 pass
+
+    # ------------------------------------------------------------------
+    # Subtitle Final Review V1.1 — Shared Player · QC · Undo/Redo Adapter
+    # ------------------------------------------------------------------
+
+    def _current_review_identity(self) -> tuple[str, str, str, str]:
+        project = getattr(getattr(self, "project_service", None), "current_project", None)
+        project_id = str(getattr(project, "project_id", "") or "")
+        source = getattr(project, "source", None)
+        source_fp = str(getattr(source, "fingerprint", "") or "")
+        source_path = str(
+            getattr(source, "path", "")
+            or getattr(source, "video_path", "")
+            or getattr(getattr(self, "video_player", None), "_original_video_path", "")
+            or getattr(self, "current_vid", "")
+            or ""
+        )
+        state = getattr(project, "state", None)
+        track_id = str(getattr(state, "active_subtitle_source_id", "default") or "default")
+        return project_id, source_fp, source_path, track_id
+
+    def _has_valid_review_activation(self) -> bool:
+        act = getattr(self, "_review_activation", None)
+        page = getattr(self, "page_subtitle_review", None)
+        if act is None or not act.active or page is None:
+            return False
+        if not hasattr(page, "has_active_session") or not page.has_active_session():
+            return False
+        return act.identity == self._current_review_identity()
+
+    def _deactivate_review_session(
+        self,
+        *,
+        clear_playlist: bool = True,
+        reset_coordinator_review_ctx: bool = True,
+    ) -> None:
+        self._review_activation = None
+        self._review_activation_epoch = int(getattr(self, "_review_activation_epoch", 0)) + 1
+        self._review_pending_added_seg_id = None
+        page = getattr(self, "page_subtitle_review", None)
+        if page is not None and hasattr(page, "enter_empty_state"):
+            page.enter_empty_state(clear_playlist=clear_playlist)
+        coord = getattr(self, "playback_coordinator", None)
+        if reset_coordinator_review_ctx and coord is not None and hasattr(coord, "reset_review_context"):
+            coord.reset_review_context()
+
+    def _resolve_review_media_path(self) -> str:
+        project = getattr(getattr(self, "project_service", None), "current_project", None)
+        if project is not None and bool(getattr(getattr(project, "state", None), "is_video_missing", False)):
+            return ""
+        vp = getattr(self, "video_player", None)
+        player = getattr(vp, "player", None) if vp is not None else None
+        if player is not None and hasattr(player, "error"):
+            try:
+                from PySide6.QtMultimedia import QMediaPlayer
+
+                if player.error() != QMediaPlayer.NoError:
+                    return ""
+            except Exception:
+                pass
+        candidates = []
+        if vp is not None:
+            candidates.append(getattr(vp, "_original_video_path", None))
+        if hasattr(self, "queue_mgr") and self.queue_mgr is not None:
+            candidates.append(getattr(self.queue_mgr, "active_vid", None))
+        if project is not None:
+            src = getattr(project, "source", None)
+            if src is not None:
+                candidates.append(getattr(src, "video_path", None))
+                candidates.append(getattr(src, "path", None))
+        candidates.append(getattr(self, "current_vid", None))
+        for raw in candidates:
+            if isinstance(raw, (str, os.PathLike)):
+                p = os.fspath(raw).strip()
+                if p and os.path.isfile(p):
+                    return p
+        return ""
+
+    def _resolve_style_for_review_hash(self, seg: dict) -> dict:
+        base_style = {}
+        proj = getattr(getattr(self, "project_service", None), "current_project", None)
+        if proj is not None:
+            base_style.update(dict(getattr(getattr(proj, "state", None), "subtitle_style", {}) or {}))
+        if not base_style and hasattr(self, "inspector_panel") and self.inspector_panel is not None:
+            try:
+                base_style.update(dict(self.inspector_panel.get_current_style() or {}))
+            except Exception:
+                pass
+        # Always include the live SubtitleOverlay renderer properties so ANY style update invalidates visual hash
+        overlay = getattr(getattr(self, "video_player", None), "subtitle_overlay", None)
+        if overlay is not None:
+            text_c = getattr(overlay, "text_color", None)
+            out_c = getattr(overlay, "outline_color", None)
+            base_style.update(
+                {
+                    "overlay_font_family": getattr(overlay, "font_family", ""),
+                    "overlay_font_size": getattr(overlay, "font_size", 0),
+                    "overlay_text_color": text_c.name() if hasattr(text_c, "name") else str(text_c or ""),
+                    "overlay_outline_color": out_c.name() if hasattr(out_c, "name") else str(out_c or ""),
+                    "overlay_outline_width": float(getattr(overlay, "outline_width", 0.0) or 0.0),
+                    "overlay_position_mode": str(getattr(overlay, "position_mode", "")),
+                }
+            )
+        custom_presets = {}
+        if overlay is not None and getattr(overlay, "custom_presets", None):
+            custom_presets = dict(overlay.custom_presets)
+        elif hasattr(self, "inspector_panel") and self.inspector_panel is not None:
+            custom_presets = dict(getattr(self.inspector_panel, "custom_presets", {}) or {})
+        preset_key = str(seg.get("style_preset", "normal") or "normal").strip().lower()
+        return {
+            "global": base_style,
+            "preset_key": preset_key,
+            "preset_def": custom_presets.get(preset_key, {}),
+        }
+
+    def _current_review_placement_and_anim(self) -> tuple[object, object]:
+        overlay = getattr(getattr(self, "video_player", None), "subtitle_overlay", None)
+        placement = getattr(overlay, "placement_state", None)
+        anim_cfg = getattr(getattr(self, "video_player", None), "anim_config", None)
+        return placement, anim_cfg
+
+    def _compute_review_hashes_for_segment(self, seg: dict) -> tuple[str, str, str]:
+        _pid, src_fp, _src_path, track_id = self._current_review_identity()
+        resolved = self._resolve_style_for_review_hash(seg)
+        placement, anim_cfg = self._current_review_placement_and_anim()
+        full_h = compute_segment_content_hash(
+            seg,
+            resolved_style=resolved,
+            placement=placement,
+            animation_config=anim_cfg,
+            source_fingerprint=src_fp,
+            active_track_id=track_id,
+        )
+        audio_h = compute_segment_audio_hash(
+            seg,
+            source_fingerprint=src_fp,
+            active_track_id=track_id,
+        )
+        visual_h = compute_segment_visual_hash(
+            seg,
+            resolved_style=resolved,
+            placement=placement,
+            animation_config=anim_cfg,
+        )
+        return full_h, audio_h, visual_h
+
+    def _on_review_state_changed_from_page(self) -> None:
+        self._sync_workspace_review_approved_indicators()
+        self._persist_review_sidecar_if_possible(user_initiated=True)
+
+    def _sync_workspace_review_approved_indicators(self) -> None:
+        """Push currently APPROVED segment IDs to Workspace SubEditor table & Timeline blocks."""
+        from core.review.review_state import ReviewStatus
+
+        page = getattr(self, "page_subtitle_review", None)
+        approved_ids: set[str] = set()
+        if (
+            page is not None
+            and getattr(page, "review_state", None) is not None
+            and not getattr(self, "_review_state_identity_mismatch", None)
+        ):
+            approved_ids = {
+                str(sid)
+                for sid, rec in page.review_state.records.items()
+                if rec.status == ReviewStatus.APPROVED
+            }
+        sub_editor = getattr(self, "sub_editor", None)
+        if sub_editor is not None and hasattr(sub_editor, "set_review_approved_ids"):
+            sub_editor.set_review_approved_ids(approved_ids)
+        track = getattr(getattr(getattr(self, "timeline_widget", None), "container", None), "track", None)
+        if track is not None and hasattr(track, "set_review_approved_ids"):
+            track.set_review_approved_ids(approved_ids)
+
+    def _reconcile_review_qc_state(self, *, save_sidecar: bool = False, refresh_export: bool = True) -> list[str]:
+        page = getattr(self, "page_subtitle_review", None)
+        if page is None or not hasattr(self, "sub_editor"):
+            return []
+        segs = getattr(self.sub_editor, "all_segments", []) or []
+        placement, anim_cfg = self._current_review_placement_and_anim()
+        rechecked = page.review_state.reconcile_with_segments(
+            segs,
+            resolve_style_fn=self._resolve_style_for_review_hash,
+            placement=placement,
+            animation_config=anim_cfg,
+        )
+        dur_ms = self._resolve_reliable_review_duration_ms() if hasattr(self, "_resolve_reliable_review_duration_ms") else 0
+        _pid, src_fp, _src_path, _track = self._current_review_identity()
+        before_gap_status = {g.gap_id: g.status for g in page.review_state.review_session.gap_scope}
+        staled_markers = page.review_state.reconcile_gap_scope_with_segments(
+            segs,
+            duration_ms=dur_ms,
+            source_fingerprint=src_fp,
+        )
+        gap_status_changed = before_gap_status != {g.gap_id: g.status for g in page.review_state.review_session.gap_scope}
+        if rechecked or staled_markers or gap_status_changed:
+            if save_sidecar:
+                self._persist_review_sidecar_if_possible(user_initiated=False)
+            if hasattr(page, "_refresh_table_and_metrics"):
+                page._refresh_table_and_metrics()
+            if getattr(page, "_mode", "") == "gap_audit" and hasattr(page, "_refresh_mode_c_ui"):
+                page._refresh_mode_c_ui()
+        if refresh_export and hasattr(self, "stack") and self.stack.currentIndex() == 4:
+            self._refresh_export_qc_warning()
+        self._sync_workspace_review_approved_indicators()
+        return rechecked
+
+    def _resolve_reliable_review_duration_ms(self) -> int:
+        """Resolve reliable media duration in ms for session restore (never returns fake 3600000 fallback)."""
+        if "_get_current_video_duration_ms" in getattr(self, "__dict__", {}):
+            try:
+                return max(0, int(self._get_current_video_duration_ms() or 0))
+            except Exception:
+                return 0
+        vp = getattr(self, "video_player", None)
+        player = getattr(vp, "player", None) if vp is not None else None
+        if player is not None and hasattr(player, "duration"):
+            try:
+                vp_dur = int(player.duration() or 0)
+                if vp_dur > 0:
+                    return vp_dur
+            except Exception:
+                pass
+        if hasattr(self, "queue_mgr") and self.queue_mgr is not None:
+            try:
+                active = getattr(self.queue_mgr, "active_vid", None)
+                if active and hasattr(self.queue_mgr, "get_item"):
+                    item = self.queue_mgr.get_item(active) or {}
+                    q_dur = int(float(item.get("duration", 0) or 0) * 1000)
+                    if q_dur > 0:
+                        return q_dur
+            except Exception:
+                pass
+        if getattr(self, "generation_panel", None) is not None:
+            try:
+                gp_dur = int(getattr(self.generation_panel, "video_duration_ms", 0) or 0)
+                if gp_dur > 0:
+                    return gp_dur
+            except Exception:
+                pass
+        if getattr(self, "timeline_widget", None) is not None:
+            try:
+                tl_dur = int(getattr(self.timeline_widget, "duration_ms", 0) or 0)
+                if tl_dur > 0:
+                    return tl_dur
+            except Exception:
+                pass
+        return 0
+
+    def _persist_review_sidecar_if_possible(
+        self,
+        *,
+        user_initiated: bool = False,
+        target_project_dir: Optional[str] = None,
+        notify_on_error: bool = True,
+        capture_active_snapshot: bool = True,
+    ) -> bool:
+        """Save review_state.json atomically as a sidecar; surface errors without false success."""
+        if getattr(self, "_restoring_review_session", False):
+            return True
+        if getattr(self, "_pending_review_restore", None) and target_project_dir is None:
+            return True
+        page = getattr(self, "page_subtitle_review", None)
+        if page is not None and hasattr(page, "_cursor_save_timer"):
+            page._cursor_save_timer.stop()
+        proj_dir = (
+            target_project_dir
+            or getattr(self, "_review_bound_project_dir", None)
+            or getattr(getattr(self, "project_service", None), "project_dir", None)
+        )
+        if page is None or not proj_dir or not os.path.isdir(proj_dir):
+            return False
+
+        # Never overwrite a corrupt or identity-mismatched sidecar in background unless user actively modifies state
+        if getattr(self, "_review_state_corrupt_error", None) or getattr(self, "_review_state_identity_mismatch", None):
+            if not user_initiated:
+                return False
+            self._review_state_corrupt_error = None
+            self._review_state_identity_mismatch = None
+
+        if target_project_dir is None:
+            pid, src_fp, src_path, track_id = self._current_review_identity()
+            if pid and not page.review_state.project_id:
+                page.review_state.project_id = pid
+            if src_fp and not page.review_state.source_fingerprint:
+                page.review_state.source_fingerprint = src_fp
+            if src_path and not page.review_state.source_path:
+                page.review_state.source_path = src_path
+            if track_id and not page.review_state.active_subtitle_source_id:
+                page.review_state.active_subtitle_source_id = track_id
+
+        if capture_active_snapshot and page.has_active_session():
+            coord = getattr(self, "playback_coordinator", None)
+            ws_pos = None
+            if coord is not None and hasattr(coord, "workspace_ctx"):
+                ws_pos = int(coord.workspace_ctx.position_ms)
+            page.capture_session_snapshot(workspace_return_position_ms=ws_pos)
+
+        try:
+            ReviewStateStore.save(proj_dir, page.review_state)
+            self._review_sidecar_dirty = False
+            self._review_last_save_error = None
+            if hasattr(page, "show_save_error"):
+                page.show_save_error(None)
+            return True
+        except Exception as exc:
+            self._review_sidecar_dirty = True
+            self._review_last_save_error = str(exc)
+            if hasattr(page, "show_save_error"):
+                page.show_save_error(
+                    f"Không thể lưu review_state.json ({exc}). Dữ liệu thay đổi vẫn được giữ trong phiên — bấm 'Thử lưu lại'."
+                )
+            if notify_on_error:
+                Toast.show_error(self, f"Không thể lưu trạng thái Rà soát (review_state.json):\n{exc}")
+            return False
+
+    def _flush_review_session_before_transition(self, *, reason: str = "transition") -> bool:
+        """Flush active/dirty Review session to its bound project directory without ending it."""
+        if getattr(self, "_restoring_review_session", False):
+            return True
+        if getattr(self, "_pending_review_restore", None):
+            return True
+        page = getattr(self, "page_subtitle_review", None)
+        if page is None:
+            return True
+        has_active = page.has_active_session()
+        is_dirty = bool(getattr(self, "_review_sidecar_dirty", False))
+        if not has_active and not is_dirty:
+            return True
+        bound_dir = getattr(self, "_review_bound_project_dir", None) or getattr(
+            getattr(self, "project_service", None), "project_dir", None
+        )
+        if not bound_dir or not os.path.isdir(bound_dir):
+            return True
+        return self._persist_review_sidecar_if_possible(
+            user_initiated=True,
+            target_project_dir=bound_dir,
+            notify_on_error=(reason != "autosave"),
+        )
+
+    def _sync_workspace_player_lock_ui(self) -> None:
+        coord = getattr(self, "playback_coordinator", None)
+        locked = bool(coord is not None and hasattr(coord, "is_review_owner") and coord.is_review_owner())
+        ph = getattr(self, "workspace_review_lock_placeholder", None)
+        if ph is not None:
+            ph.setVisible(locked)
+
+    def _load_or_reset_review_state_for_project(
+        self,
+        *,
+        force_reload: bool = False,
+        reset_player_context: bool = True,
+    ) -> None:
+        page = getattr(self, "page_subtitle_review", None)
+        if page is None:
+            return
+        proj_dir = getattr(getattr(self, "project_service", None), "project_dir", None)
+        pid, src_fp, src_path, track_id = self._current_review_identity()
+        identity = (pid, src_fp, src_path, track_id)
+
+        prev_dir = getattr(self, "_review_bound_project_dir", None)
+        prev_identity = getattr(self, "_review_bound_identity", None)
+
+        # Idempotent callback guard when queue/workspace reloads for the ALREADY-bound project & identity
+        if not force_reload and prev_dir == proj_dir and prev_identity == identity and proj_dir is not None:
+            if self._has_valid_review_activation():
+                self._reconcile_review_qc_state(save_sidecar=False)
+                return
+            if getattr(self, "_pending_review_restore", None):
+                self._try_complete_pending_review_restore()
+                return
+
+        # Flush previous active session before loading the new project/track
+        if prev_dir and (prev_dir != proj_dir or prev_identity != identity):
+            if (page.has_active_session() or getattr(self, "_review_sidecar_dirty", False)) and not getattr(self, "_pending_review_restore", None):
+                self._persist_review_sidecar_if_possible(
+                    user_initiated=True,
+                    target_project_dir=prev_dir,
+                    notify_on_error=True,
+                )
+
+        w = getattr(self, "_review_export_worker", None)
+        if w is not None and w.isRunning():
+            w.cancel()
+        self._pending_review_restore = None
+        self._review_sidecar_dirty = False
+        self._review_last_save_error = None
+        self._deactivate_review_session(clear_playlist=True, reset_coordinator_review_ctx=reset_player_context)
+        coord = getattr(self, "playback_coordinator", None)
+        if reset_player_context and coord is not None:
+            coord.reset_for_project_switch()
+            if hasattr(self, "stack") and self.stack.currentIndex() == 1:
+                coord.set_owner_visible(True)
+
+        res = ReviewStateStore.load(
+            proj_dir,
+            expected_project_id=pid,
+            expected_source_fingerprint=src_fp,
+            expected_source_path=src_path,
+            expected_subtitle_source_id=track_id,
+        )
+        self._review_bound_project_dir = proj_dir
+        self._review_bound_identity = identity
+        self._review_state_corrupt_error = res.corrupt_error
+        self._review_state_identity_mismatch = res.identity_mismatch_reason
+        page.set_review_state(res.state, corrupt_error=res.corrupt_error)
+
+        if res.identity_mismatch_reason:
+            if hasattr(page, "_show_notice"):
+                page._show_notice(
+                    f"⚠️ Không thể dùng phiên Rà soát cũ do lệch định danh nguồn/track ({res.identity_mismatch_reason}). Đã giữ nguyên file cũ trên đĩa."
+                )
+        else:
+            # Rebind/reconcile loaded QC hashes against live segments (read-only, no disk write)
+            # before restoring session or computing Export Center QC summary.
+            if res.loaded_from_disk and res.corrupt_error is None and getattr(getattr(self, "sub_editor", None), "all_segments", None):
+                self._reconcile_review_qc_state(save_sidecar=False, refresh_export=False)
+            if reset_player_context and res.loaded_from_disk and res.state.has_persisted_active_session:
+                self._pending_review_restore = {
+                    "project_dir": proj_dir,
+                    "identity": identity,
+                    "state": res.state,
+                }
+                self._try_complete_pending_review_restore()
+
+        self._sync_workspace_player_lock_ui()
+        self._sync_workspace_review_approved_indicators()
+        self._refresh_export_qc_warning()
+
+    def _try_complete_pending_review_restore(self) -> bool:
+        """Restore pending active Review session once live segments & media duration are ready."""
+        pending = getattr(self, "_pending_review_restore", None)
+        page = getattr(self, "page_subtitle_review", None)
+        if not pending or page is None:
+            return False
+
+        proj_dir = getattr(getattr(self, "project_service", None), "project_dir", None)
+        cur_identity = self._current_review_identity()
+        if pending.get("project_dir") != proj_dir or pending.get("identity") != cur_identity:
+            self._pending_review_restore = None
+            return False
+
+        media_path = self._resolve_review_media_path()
+        if not media_path:
+            page.show_pending_media_state(
+                "Phiên Rà soát trước đó đang tạm dừng chờ video nguồn.\n"
+                "Hãy chọn Dự Án → Đổi / Định vị lại video để tiếp tục đúng vị trí đã lưu."
+            )
+            return False
+
+        dur_ms = self._resolve_reliable_review_duration_ms()
+        if dur_ms <= 0:
+            # Slow media load: wait for durationChanged / waveform_ready without writing 0/0 snapshot!
+            page.show_pending_media_state(
+                "Đang nạp thông số video nguồn để khôi phục phiên Rà soát..."
+            )
+            return False
+
+        segs = getattr(getattr(self, "sub_editor", None), "all_segments", []) or []
+        state: ReviewSessionState = pending["state"]
+        persisted = state.review_session
+        if persisted.mode == "timeline_audit" and not segs and dur_ms <= 0:
+            return False
+
+        self._pending_review_restore = None
+        self._restoring_review_session = True
+        try:
+            self._reconcile_review_qc_state(save_sidecar=False, refresh_export=False)
+            self._review_activation_epoch = int(getattr(self, "_review_activation_epoch", 0)) + 1
+            epoch = self._review_activation_epoch
+            self._review_activation = ReviewActivation(
+                session_id=persisted.session_id or uuid.uuid4().hex,
+                epoch=epoch,
+                identity=cur_identity,
+                selected_ids=list(persisted.scope_ids),
+                active=True,
+            )
+
+            coord = getattr(self, "playback_coordinator", None)
+            if coord is not None and persisted.workspace_return_position_ms is not None and hasattr(coord, "workspace_ctx"):
+                coord.workspace_ctx.position_ms = max(0, int(persisted.workspace_return_position_ms))
+            in_review_tab = bool(hasattr(self, "stack") and self.stack.currentIndex() == 6)
+            if coord is not None and hasattr(coord, "acquire_review_lease"):
+                coord.acquire_review_lease(visible=in_review_tab)
+
+            wf_widget = getattr(getattr(getattr(self, "timeline_widget", None), "container", None), "waveform", None)
+            if wf_widget is not None:
+                page.set_waveform_cache(
+                    getattr(wf_widget, "waveform_data", None),
+                    chunk_ms=int(getattr(wf_widget, "chunk_ms", 10) or 10),
+                    vad_data=getattr(wf_widget, "vad_data", None),
+                )
+
+            ok, notice = page.restore_persisted_session(
+                persisted,
+                segs,
+                dur_ms,
+                session_epoch=epoch,
+                seek_now=in_review_tab,
+            )
+            if not ok:
+                self._review_activation = None
+                if coord is not None and hasattr(coord, "release_review_lease"):
+                    coord.release_review_lease(
+                        workspace_visible=bool(hasattr(self, "stack") and self.stack.currentIndex() == 1)
+                    )
+                if notice and hasattr(page, "_show_notice"):
+                    page._show_notice(f"⚠️ {notice}")
+                self._sync_workspace_player_lock_ui()
+                return False
+
+            if coord is not None and hasattr(coord, "review_ctx"):
+                coord.review_ctx.position_ms = int(page.review_state.review_position_ms or 0)
+                coord._review_context_initialized = True
+        finally:
+            self._restoring_review_session = False
+
+        self._sync_workspace_player_lock_ui()
+        self._sync_workspace_review_approved_indicators()
+        self._refresh_export_qc_warning()
+        if in_review_tab and page.is_mode_a_queue_completed():
+            act = self._review_activation
+            QTimer.singleShot(0, lambda a=act: self._on_review_completion_requested()
+                              if getattr(self, "_review_activation", None) is a else None)
+        return True
+
+    def _sync_review_page_from_live_data(self, *, preserve_position: bool = True) -> None:
+        page = getattr(self, "page_subtitle_review", None)
+        if page is None or not self._has_valid_review_activation():
+            return
+        segs = getattr(getattr(self, "sub_editor", None), "all_segments", []) or []
+        dur_ms = self._get_current_video_duration_ms() if hasattr(self, "_get_current_video_duration_ms") else 0
+        # Read cached waveform directly from Workspace TimelineWidget — NEVER run FFmpeg!
+        wf_widget = getattr(getattr(getattr(self, "timeline_widget", None), "container", None), "waveform", None)
+        if wf_widget is not None:
+            page.set_waveform_cache(
+                getattr(wf_widget, "waveform_data", None),
+                chunk_ms=int(getattr(wf_widget, "chunk_ms", 10) or 10),
+                vad_data=getattr(wf_widget, "vad_data", None),
+            )
+        added_id = getattr(self, "_review_pending_added_seg_id", None)
+        self._review_pending_added_seg_id = None
+        still_active = page.refresh_active_scope(
+            segs,
+            duration_ms=dur_ms,
+            preserve_position=preserve_position,
+            added_segment_id=added_id,
+        )
+        if not still_active:
+            self._end_review_session_and_release_player(return_to_workspace=False, skip_unsaved_prompt=True)
+
+    def _on_review_live_segments_changed(self, *_args) -> None:
+        self._reconcile_review_qc_state(save_sidecar=False)
+        if self._has_valid_review_activation():
+            cur_is_review = hasattr(self, "stack") and self.stack.currentIndex() == 6
+            self._sync_review_page_from_live_data(preserve_position=cur_is_review)
+
+    def _on_workspace_mark_approved_requested(self, selected_ids: list) -> None:
+        """Directly mark selected subtitles APPROVED from Video Workspace without switching to Review."""
+        page = getattr(self, "page_subtitle_review", None)
+        if page is None:
+            return
+        from core.review.preview_range_planner import parse_time_to_ms, segment_stable_id
+
+        segs = getattr(getattr(self, "sub_editor", None), "all_segments", []) or []
+        req_set = {str(sid).strip() for sid in (selected_ids or ()) if str(sid).strip()}
+        valid_pairs = [
+            (segment_stable_id(seg, i), seg)
+            for i, seg in enumerate(segs)
+            if segment_stable_id(seg, i) in req_set
+        ]
+        if not valid_pairs:
+            return
+
+        identity = self._current_review_identity()
+        if getattr(self, "_review_bound_identity", None) != identity:
+            self._load_or_reset_review_state_for_project(reset_player_context=False)
+        self._reconcile_review_qc_state(save_sidecar=False, refresh_export=False)
+
+        for sid, seg in valid_pairs:
+            full_h, audio_h, visual_h = self._compute_review_hashes_for_segment(seg)
+            raw_s = seg.get("start_ms") if seg.get("start_ms") is not None else seg.get("start", 0)
+            raw_e = seg.get("end_ms") if seg.get("end_ms") is not None else seg.get("end", 0)
+            page.review_state.approve_segment(
+                sid,
+                content_hash=full_h,
+                audio_hash=audio_h,
+                visual_hash=visual_h,
+                start_ms=parse_time_to_ms(raw_s),
+                end_ms=parse_time_to_ms(raw_e),
+            )
+
+        self._sync_workspace_review_approved_indicators()
+        if page.has_active_session() and hasattr(page, "_refresh_table_and_metrics"):
+            page._refresh_table_and_metrics()
+        self._persist_review_sidecar_if_possible(user_initiated=True)
+        Toast.show_success(self, f"✓ Đã đánh dấu Đạt {len(valid_pairs)} câu phụ đề.")
+
+    def _on_send_to_review_requested(self, selected_ids: list) -> None:
+        """Explicitly activate Review Mode A for validated selected IDs and ready video source."""
+        page = getattr(self, "page_subtitle_review", None)
+        if page is None:
+            return
+        if self._has_valid_review_activation():
+            Toast.show_warning(self, "Đang có phiên rà soát. Hãy tiếp tục hoặc kết thúc phiên hiện tại trước khi gửi nhóm mới.")
+            return
+        from core.review.preview_range_planner import segment_stable_id
+
+        segs = getattr(getattr(self, "sub_editor", None), "all_segments", []) or []
+        req_set = {str(sid).strip() for sid in (selected_ids or ()) if str(sid).strip()}
+        valid_ids = [
+            segment_stable_id(seg, i)
+            for i, seg in enumerate(segs)
+            if segment_stable_id(seg, i) in req_set
+        ]
+        if not valid_ids:
+            Toast.show_warning(
+                self,
+                "Không có câu phụ đề hợp lệ để gửi sang Rà soát phụ đề.",
+            )
+            return
+
+        media_path = self._resolve_review_media_path()
+        if not media_path:
+            Toast.show_warning(
+                self,
+                "Chưa nạp video nguồn hợp lệ — vui lòng nạp video trước khi gửi sang Rà soát phụ đề.",
+            )
+            return
+
+        identity = self._current_review_identity()
+        # Use QC from the current project/track, never an old project's records.
+        if getattr(self, "_review_bound_identity", None) != identity:
+            self._load_or_reset_review_state_for_project(reset_player_context=False)
+        # Edits after approval can turn APPROVED into RECHECK. Reconcile first.
+        self._reconcile_review_qc_state(save_sidecar=True, refresh_export=False)
+        # Allow re-reviewing already APPROVED subtitles instead of blocking them.
+
+        self._review_activation_epoch = int(getattr(self, "_review_activation_epoch", 0)) + 1
+        epoch = self._review_activation_epoch
+        self._review_activation = ReviewActivation(
+            session_id=uuid.uuid4().hex,
+            epoch=epoch,
+            identity=identity,
+            selected_ids=list(valid_ids),
+            active=True,
+        )
+
+        coord = getattr(self, "playback_coordinator", None)
+        if coord is not None and hasattr(coord, "reset_review_context"):
+            coord.reset_review_context()
+
+        dur_ms = self._get_current_video_duration_ms() if hasattr(self, "_get_current_video_duration_ms") else 0
+        self._arming_review_activation = True
+        try:
+            if coord is not None and hasattr(coord, "acquire_review_lease"):
+                coord.acquire_review_lease(visible=True)
+            self.switch_page(10, animate=False)
+        finally:
+            self._arming_review_activation = False
+
+        # Guard against rapid tab/project change during host transition
+        if (
+            self._review_activation is None
+            or self._review_activation.epoch != epoch
+            or self._review_activation.identity != self._current_review_identity()
+            or not (hasattr(self, "stack") and self.stack.currentIndex() == 6)
+        ):
+            return
+
+        wf_widget = getattr(getattr(getattr(self, "timeline_widget", None), "container", None), "waveform", None)
+        if wf_widget is not None:
+            page.set_waveform_cache(
+                getattr(wf_widget, "waveform_data", None),
+                chunk_ms=int(getattr(wf_widget, "chunk_ms", 10) or 10),
+                vad_data=getattr(wf_widget, "vad_data", None),
+            )
+        self._pending_review_restore = None
+        if not page.activate_selection(
+            valid_ids,
+            segs,
+            dur_ms,
+            session_epoch=epoch,
+            session_id=self._review_activation.session_id,
+        ):
+            self._end_review_session_and_release_player(return_to_workspace=False, skip_unsaved_prompt=True)
+            return
+        self._review_bound_project_dir = getattr(getattr(self, "project_service", None), "project_dir", None)
+        self._review_bound_identity = identity
+        self._persist_review_sidecar_if_possible(user_initiated=True, notify_on_error=True)
+        self._sync_workspace_player_lock_ui()
+
+    def _on_start_review_mode_b_requested(self) -> None:
+        """Explicit user action: acquire shared player lease and start Mode B timeline audit."""
+        page = getattr(self, "page_subtitle_review", None)
+        if page is None:
+            return
+        if self._has_valid_review_activation():
+            Toast.show_warning(self, "Đang có phiên rà soát. Hãy tiếp tục hoặc kết thúc phiên hiện tại trước khi gửi nhóm mới.")
+            return
+        media_path = self._resolve_review_media_path()
+        if not media_path:
+            Toast.show_warning(
+                self,
+                "Chưa nạp video nguồn hợp lệ — vui lòng nạp video trước khi bắt đầu Chế độ B.",
+            )
+            return
+        segs = getattr(getattr(self, "sub_editor", None), "all_segments", []) or []
+        dur_ms = self._get_current_video_duration_ms() if hasattr(self, "_get_current_video_duration_ms") else 0
+        if not segs and int(dur_ms or 0) <= 0:
+            Toast.show_warning(self, "Chưa có phụ đề hoặc thời lượng hợp lệ để mở Chế độ B.")
+            return
+
+        identity = self._current_review_identity()
+        self._review_activation_epoch = int(getattr(self, "_review_activation_epoch", 0)) + 1
+        epoch = self._review_activation_epoch
+        self._review_activation = ReviewActivation(
+            session_id=uuid.uuid4().hex,
+            epoch=epoch,
+            identity=identity,
+            selected_ids=[],
+            active=True,
+        )
+
+        coord = getattr(self, "playback_coordinator", None)
+        if coord is not None and hasattr(coord, "reset_review_context"):
+            coord.reset_review_context()
+
+        self._arming_review_activation = True
+        try:
+            if coord is not None and hasattr(coord, "acquire_review_lease"):
+                coord.acquire_review_lease(visible=True)
+            self.switch_page(10, animate=False)
+        finally:
+            self._arming_review_activation = False
+
+        if (
+            self._review_activation is None
+            or self._review_activation.epoch != epoch
+            or self._review_activation.identity != self._current_review_identity()
+            or not (hasattr(self, "stack") and self.stack.currentIndex() == 6)
+        ):
+            return
+
+        self._reconcile_review_qc_state(save_sidecar=False)
+        wf_widget = getattr(getattr(getattr(self, "timeline_widget", None), "container", None), "waveform", None)
+        if wf_widget is not None:
+            page.set_waveform_cache(
+                getattr(wf_widget, "waveform_data", None),
+                chunk_ms=int(getattr(wf_widget, "chunk_ms", 10) or 10),
+                vad_data=getattr(wf_widget, "vad_data", None),
+            )
+        self._pending_review_restore = None
+        if not page.activate_mode_b(
+            segs,
+            dur_ms,
+            session_epoch=epoch,
+            session_id=self._review_activation.session_id,
+        ):
+            self._end_review_session_and_release_player(return_to_workspace=False, skip_unsaved_prompt=True)
+            return
+        self._review_bound_project_dir = getattr(getattr(self, "project_service", None), "project_dir", None)
+        self._review_bound_identity = identity
+        self._persist_review_sidecar_if_possible(user_initiated=True, notify_on_error=True)
+        self._sync_workspace_player_lock_ui()
+
+    def _on_review_completion_requested(self) -> None:
+        """Close only after explicit QC completion, never on tab navigation."""
+        if getattr(self, "_review_completion_in_progress", False):
+            return
+        page = getattr(self, "page_subtitle_review", None)
+        if (
+            page is None or not self._has_valid_review_activation()
+            or getattr(self, "_arming_review_activation", False)
+            or getattr(self, "_restoring_review_session", False)
+            or not hasattr(self, "stack") or self.stack.currentIndex() != 6
+            or not page.is_mode_a_queue_completed()
+            or getattr(self, "_review_export_worker", None) is not None
+        ):
+            return
+        # Use the existing transactional end/save/lease path. A failed save must
+        # leave the current Review session and player ownership intact.
+        self._review_completion_in_progress = True
+        try:
+            if self._end_review_session_and_release_player(return_to_workspace=True):
+                QMessageBox.information(
+                    self, "Hoàn tất rà soát",
+                    "Không còn câu phụ đề cần rà soát trong nhóm này.\n"
+                    "Đã kết thúc phiên và trả video player về Video Workspace.",
+                )
+        finally:
+            self._review_completion_in_progress = False
+
+    def _end_review_session_and_release_player(
+        self,
+        *,
+        return_to_workspace: bool = False,
+        skip_unsaved_prompt: bool = False,
+        mark_ended: bool = True,
+    ) -> bool:
+        """Explicitly end Review session and return shared player lease back to Workspace."""
+        page = getattr(self, "page_subtitle_review", None)
+        if (
+            not skip_unsaved_prompt
+            and page is not None
+            and hasattr(page, "has_unsaved_quick_edit")
+            and page.has_unsaved_quick_edit()
+        ):
+            from PySide6.QtWidgets import QMessageBox
+
+            choice = QMessageBox.question(
+                self,
+                "Sửa nhanh chưa lưu",
+                "Đang có thay đổi chưa lưu ở khung Sửa nhanh tại Rà soát phụ đề.\n"
+                "Bạn có muốn lưu trước khi kết thúc phiên và trả player về Workspace?",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if choice == QMessageBox.StandardButton.Cancel:
+                return False
+            if choice == QMessageBox.StandardButton.Save:
+                page._on_apply_quick_edit()
+
+        self._pending_review_restore = None
+        if mark_ended and page is not None:
+            import copy
+            from PySide6.QtWidgets import QMessageBox
+
+            from core.review.review_state import ModeACursor, ModeCCursor
+
+            backup_rs = copy.deepcopy(page.review_state.review_session)
+            rs = page.review_state.review_session
+            rs.status = "ended"
+            rs.scope_ids = []
+            rs.batch_selected_ids = []
+            rs.active_segment_id = None
+            rs.filter_key = "ALL"
+            rs.current_page = 0
+            rs.turn_index = 0
+            rs.turn_core_start_ms = None
+            rs.turn_core_end_ms = None
+            rs.review_position_ms = 0
+            rs.block_index = 0
+            rs.extra_ranges = []
+            rs.a_cursor = ModeACursor()
+            rs.c_cursor = ModeCCursor()
+            rs.gap_scope = []
+            rs.c_active_region_ids = None
+            rs.gap_markers = []
+            rs.gap_heard_ranges = {}
+            rs.gap_skipped_ids = []
+
+            proj_dir = getattr(self, "_review_bound_project_dir", None) or getattr(
+                getattr(self, "project_service", None), "project_dir", None
+            )
+            if proj_dir and os.path.isdir(proj_dir):
+                saved_ok = self._persist_review_sidecar_if_possible(
+                    user_initiated=True,
+                    target_project_dir=proj_dir,
+                    notify_on_error=False,
+                    capture_active_snapshot=False,
+                )
+                if not saved_ok:
+                    if not skip_unsaved_prompt:
+                        ans = QMessageBox.warning(
+                            self,
+                            "Lỗi lưu trạng thái rà soát",
+                            f"Không thể lưu trạng thái kết thúc vào review_state.json:\n{self._review_last_save_error}\n\n"
+                            "Thử lưu lại hoặc Hủy để giữ nguyên phiên hiện tại?",
+                            QMessageBox.StandardButton.Retry | QMessageBox.StandardButton.Cancel,
+                            QMessageBox.StandardButton.Retry,
+                        )
+                        if ans == QMessageBox.StandardButton.Retry:
+                            saved_ok = self._persist_review_sidecar_if_possible(
+                                user_initiated=True,
+                                target_project_dir=proj_dir,
+                                notify_on_error=True,
+                                capture_active_snapshot=False,
+                            )
+                        if not saved_ok:
+                            page.review_state.review_session = backup_rs
+                            return False
+                    else:
+                        Toast.show_error(
+                            self,
+                            f"Không thể lưu trạng thái kết thúc rà soát: {self._review_last_save_error}",
+                        )
+
+        self._deactivate_review_session(clear_playlist=True, reset_coordinator_review_ctx=True)
+        coord = getattr(self, "playback_coordinator", None)
+        ws_visible = bool(
+            return_to_workspace or (hasattr(self, "stack") and self.stack.currentIndex() == 1)
+        )
+        if coord is not None:
+            if hasattr(coord, "release_review_lease"):
+                coord.release_review_lease(workspace_visible=ws_visible)
+            else:
+                coord.transition_to(PlaybackMode.WORKSPACE if ws_visible else PlaybackMode.NONE)
+        if return_to_workspace and getattr(self, "_active_nav_index", None) != 1:
+            self.switch_page(1, animate=False)
+        else:
+            self._sync_workspace_player_lock_ui()
+        return True
+
+    def _on_review_export_selected_requested(self, selected_ids: list) -> None:
+        """Smart Review Export: explicit selection includes non-approved context; whole session stays error-only."""
+        from datetime import datetime, timezone
+        from PySide6.QtWidgets import QDialog, QMessageBox, QProgressDialog
+        from core.media.segment_audio_exporter import build_preview_moan_suppress_filter
+        from core.review.review_export_planner import plan_smart_review_export
+        from core.review.review_export_worker import (
+            SmartReviewExportWorker,
+            list_planned_smart_review_output_paths,
+        )
+        from ui.dialogs.review_export_dialog import ReviewExportDialog
+
+        if not self._has_valid_review_activation():
+            Toast.show_warning(self, "Chưa có phiên Rà soát đang hoạt động.")
+            return
+        for attr in ("_review_export_worker", "_audio_export_worker"):
+            w = getattr(self, attr, None)
+            if w is not None and w.isRunning():
+                Toast.show_info(self, "Đang xuất âm thanh, vui lòng chờ hoàn tất.")
+                return
+
+        video_path = self._resolve_review_media_path()
+        if not video_path:
+            Toast.show_warning(self, "Không tìm thấy video nguồn hợp lệ để xuất Review.")
+            return
+
+        page = getattr(self, "page_subtitle_review", None)
+        if page is None:
+            return
+        segs = list(getattr(getattr(self, "sub_editor", None), "all_segments", []) or [])
+        dur_ms = int(self._get_current_video_duration_ms() or 0) if hasattr(self, "_get_current_video_duration_ms") else 0
+
+        def _make_plan(use_all: bool):
+            return plan_smart_review_export(
+                segs,
+                page.review_state,
+                sub_scope_ids=selected_ids,
+                include_all_session=bool(use_all),
+                duration_ms=dur_ms,
+            )
+
+        try:
+            selected_plan = _make_plan(False)
+            session_plan = _make_plan(True)
+        except ValueError as exc:
+            Toast.show_warning(self, str(exc))
+            return
+
+        if selected_plan.is_empty and session_plan.is_empty:
+            Toast.show_info(self, "Không có lỗi cần xuất.")
+            return
+
+        initial_all = not bool(selected_ids)
+        active_plan = session_plan if initial_all else selected_plan
+
+        last_dir = getattr(self, "_last_review_export_dir", "") or getattr(self, "_last_audio_export_dir", "")
+        default_dir = last_dir if last_dir and os.path.isdir(last_dir) else os.path.dirname(video_path)
+        dlg = ReviewExportDialog(
+            active_plan,
+            default_dir=default_dir,
+            plan_factory=_make_plan,
+            initial_include_all_session=initial_all,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+        opts = dlg.get_options()
+        chosen_plan = opts.get("active_plan") or active_plan
+        if chosen_plan.is_empty:
+            Toast.show_info(self, "Không có lỗi cần xuất.")
+            return
+        out_dir = opts["output_dir"]
+        if not out_dir:
+            return
+
+        planned_paths = list_planned_smart_review_output_paths(
+            chosen_plan,
+            out_dir,
+            audio_format=opts["audio_format"],
+            export_sub_audio=opts["export_sub_audio"],
+            include_srt=opts["include_srt"],
+            export_gap_audio=opts["export_gap_audio"],
+            include_map=opts["include_map"],
+        )
+        existing = [os.path.basename(p) for p in planned_paths if os.path.exists(p)]
+        if existing:
+            ans = QMessageBox.question(
+                self,
+                "Xác nhận ghi đè tệp",
+                "Các tệp sau đã tồn tại trong thư mục đích và sẽ bị ghi đè:\n- "
+                + "\n- ".join(existing[:8]),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        snap_identity = self._current_review_identity()
+        if not self._has_valid_review_activation():
+            Toast.show_warning(self, "Phiên Rà soát hoặc nguồn video vừa thay đổi — đã hủy xuất.")
+            return
+
+        self._last_review_export_dir = out_dir
+        audio_filter = (build_preview_moan_suppress_filter() or None) if opts["use_moan_filter"] else None
+        source_meta = {
+            "project_id": snap_identity[0],
+            "source_fingerprint": snap_identity[1],
+            "source_path": snap_identity[2],
+            "track_id": snap_identity[3],
+        }
+
+        do_sub_audio = bool(opts["export_sub_audio"] and chosen_plan.sub_items)
+        do_srt = bool(opts["include_srt"] and chosen_plan.sub_items)
+        do_gap_audio = bool(opts["export_gap_audio"] and chosen_plan.marker_items)
+        do_map = bool(opts["include_map"] and (do_sub_audio or do_gap_audio))
+        total_steps = (
+            (len(chosen_plan.sub_items) + 1 if do_sub_audio else 0)
+            + (len(chosen_plan.marker_items) + 1 if do_gap_audio else 0)
+            + (1 if do_srt else 0)
+            + (1 if do_map else 0)
+        )
+        progress = QProgressDialog(
+            f"Đang xuất Review ({len(chosen_plan.sub_items)} sub + {len(chosen_plan.marker_items)} gap)...",
+            "Hủy",
+            0,
+            max(1, total_steps),
+            self,
+        )
+        progress.setWindowTitle("Xuất Review thông minh")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.show()
+
+        worker = SmartReviewExportWorker(
+            video_path,
+            chosen_plan,
+            out_dir,
+            audio_format=opts["audio_format"],
+            export_sub_audio=do_sub_audio,
+            include_srt=do_srt,
+            export_gap_audio=do_gap_audio,
+            include_map=do_map,
+            sub_separator_ms=opts["sub_separator_ms"],
+            gap_separator_ms=opts["gap_separator_ms"],
+            audio_filter=audio_filter,
+            source_identity=source_meta,
+            parent=self,
+        )
+        self._review_export_worker = worker
+        progress.canceled.connect(worker.cancel)
+        worker.progress_signal.connect(
+            lambda done, total, label, dlg_p=progress: (
+                dlg_p.setMaximum(max(1, total)),
+                dlg_p.setValue(done),
+                dlg_p.setLabelText(f"Đang xuất {done}/{total}: {label}"),
+            )
+        )
+
+        export_session_id = page.review_state.review_session.session_id
+        export_completed = False
+
+        def _cleanup(w=worker, dlg_p=progress):
+            dlg_p.close()
+            dlg_p.deleteLater()
+            if getattr(self, "_review_export_worker", None) is w:
+                self._review_export_worker = None
+                if (export_completed and self._current_review_identity() == snap_identity
+                    and page.review_state.review_session.session_id == export_session_id):
+                    self._on_review_completion_requested()
+
+        def _on_done(result):
+            nonlocal export_completed
+            if getattr(result, "cancelled", False) or getattr(worker, "_is_cancelled", False):
+                Toast.show_info(self, "Đã hủy xuất Review và dọn các tệp tạm.")
+                return
+            if self._current_review_identity() != snap_identity:
+                Toast.show_warning(self, "Nguồn dự án vừa đổi trong lúc xuất — hãy kiểm tra thư mục xuất.")
+                return
+            # Only the exact marker snapshots actually exported as gap audio may
+            # be marked exported. Otherwise auto-completion could discard work.
+            if page.review_state.review_session.session_id == export_session_id and do_gap_audio:
+                exported_mids = {
+                    (m.marker_id, m.gap_id, m.start_ms, m.end_ms, m.qc_tag, m.note)
+                    for m in chosen_plan.marker_items
+                }
+                stamp = datetime.now(timezone.utc).isoformat()
+                for gm in page.review_state.review_session.gap_markers:
+                    key = (gm.marker_id, gm.gap_id, gm.start_ms, gm.end_ms, gm.qc_tag, gm.note)
+                    if gm.is_exportable and key in exported_mids:
+                        gm.exported_at = stamp
+                self._persist_review_sidecar_if_possible(user_initiated=False)
+            names = [os.path.basename(p) for p in getattr(result, "exported_files", ()) if p]
+            export_completed = bool(names)
+            Toast.show_success(
+                self,
+                f"Đã xuất Review ({len(chosen_plan.sub_items)} sub, {len(chosen_plan.marker_items)} gap):\n"
+                + ", ".join(names),
+            )
+
+        def _on_err(err: str):
+            Toast.show_warning(self, f"Lỗi xuất Review: {err}")
+
+        worker.finished_signal.connect(_on_done)
+        worker.error_signal.connect(_on_err)
+        worker.finished.connect(_cleanup)
+        worker.start()
+
+    def _on_review_open_in_studio(self, segment_id: str) -> None:
+        """Explicit user action: jump to Studio Workspace and select the requested segment."""
+        segs = getattr(getattr(self, "sub_editor", None), "all_segments", []) or []
+        target_idx = -1
+        for i, seg in enumerate(segs):
+            sid = str(seg.get("id") or f"stt:{seg.get('stt', i + 1)}")
+            if sid == str(segment_id):
+                target_idx = i
+                break
+        self.switch_page(1, animate=False)
+        if target_idx >= 0 and hasattr(self, "sub_editor"):
+            if hasattr(self.sub_editor, "select_segment"):
+                self.sub_editor.select_segment(target_idx)
+
+    def _on_review_edit_segment_requested(
+        self, segment_id: str, new_text: str, new_start_ms: int, new_end_ms: int
+    ) -> None:
+        """Commit quick text/timing edits from Review through GlobalUndoManager without switching tabs."""
+        if not self._has_valid_review_activation():
+            return
+        page = getattr(self, "page_subtitle_review", None)
+        if (
+            page is not None
+            and getattr(page, "_mode", "selected") == "selected"
+            and str(segment_id) not in set(page.selected_scope_ids)
+        ):
+            return
+        segs = getattr(getattr(self, "sub_editor", None), "all_segments", []) or []
+        target_idx = -1
+        for i, seg in enumerate(segs):
+            sid = str(seg.get("id") or f"stt:{seg.get('stt', i + 1)}")
+            if sid == str(segment_id):
+                target_idx = i
+                break
+        if target_idx < 0:
+            return
+        seg = segs[target_idx]
+        if new_end_ms <= new_start_ms:
+            Toast.show_warning(self, "Source End phải lớn hơn Source Start.")
+            return
+
+        # Collision check against neighbors (warn user instead of auto-deleting any subtitle)
+        from ui.SubEditor import time_str_to_ms
+        for i, other in enumerate(segs):
+            if i == target_idx:
+                continue
+            os_ms = int(other.get("start_ms")) if other.get("start_ms") is not None else time_str_to_ms(str(other.get("start", "00:00:00,000")))
+            oe_ms = int(other.get("end_ms")) if other.get("end_ms") is not None else time_str_to_ms(str(other.get("end", "00:00:00,000")))
+            if new_start_ms < oe_ms and new_end_ms > os_ms:
+                Toast.show_warning(
+                    self,
+                    f"Cảnh báo: Mốc thời gian giao với câu #{other.get('stt', i + 1)} (vẫn giữ nguyên các câu hiện có).",
+                )
+                break
+
+        old_text = str(seg.get("text", "") or "")
+        old_start = seg.get("start")
+        old_end = seg.get("end")
+        old_s_ms = int(seg.get("start_ms")) if seg.get("start_ms") is not None else time_str_to_ms(str(old_start or "00:00:00,000"))
+        old_e_ms = int(seg.get("end_ms")) if seg.get("end_ms") is not None else time_str_to_ms(str(old_end or "00:00:00,000"))
+
+        text_changed = (old_text != new_text)
+        timing_changed = (old_s_ms != new_start_ms or old_e_ms != new_end_ms)
+        if not text_changed and not timing_changed:
+            return
+
+        from core.subtitle.edit_text_command import EditTextCommand
+        from core.subtitle.edit_timing_command import EditTimingCommand
+
+        text_cmd = EditTextCommand(target_idx, old_text, new_text, segs) if text_changed else None
+        timing_cmd = None
+        if timing_changed:
+            fmt_s = self.sub_editor.ms_to_time_str(new_start_ms) if isinstance(old_start, str) else new_start_ms
+            fmt_e = self.sub_editor.ms_to_time_str(new_end_ms) if isinstance(old_end, str) else new_end_ms
+            timing_cmd = EditTimingCommand(target_idx, old_start, old_end, fmt_s, fmt_e, data_provider=segs)
+
+        if text_cmd is not None and timing_cmd is not None:
+            from core.subtitle.base_command import SubtitleCommand
+
+            class _CompositeQuickEditCommand(SubtitleCommand):
+                def __init__(self, sub_cmds, data_provider):
+                    super().__init__("Sửa nhanh phụ đề (Review)", data_provider)
+                    self._sub_cmds = list(sub_cmds)
+
+                def redo(self):
+                    for sub_cmd in self._sub_cmds:
+                        sub_cmd.redo()
+
+                def undo(self):
+                    for sub_cmd in reversed(self._sub_cmds):
+                        sub_cmd.undo()
+
+            self.undo_manager.push(_CompositeQuickEditCommand([text_cmd, timing_cmd], segs))
+        elif text_cmd is not None:
+            self.undo_manager.push(text_cmd)
+        elif timing_cmd is not None:
+            self.undo_manager.push(timing_cmd)
+
+    def _on_review_add_missing_speech_requested(
+        self, source_start_ms: int, source_end_ms: int, text: str
+    ) -> None:
+        """Create a new subtitle at explicit Source Time from Review via AddCommand / GlobalUndoManager.
+
+        Never switches tabs, never auto-plays, never mutates Workspace playhead, never auto-deletes colliding subs.
+        """
+        if not self._has_valid_review_activation():
+            return
+        if source_end_ms <= source_start_ms:
+            Toast.show_warning(self, "Khoảng Source Time không hợp lệ.")
+            return
+        segs = getattr(getattr(self, "sub_editor", None), "all_segments", []) or []
+        from core.subtitle.add_command import AddCommand
+        from ui.SubEditor import time_str_to_ms
+
+        # Collision check against existing subtitles (warn user instead of auto-deleting any subtitle)
+        for i, other in enumerate(segs):
+            os_ms = int(other.get("start_ms")) if other.get("start_ms") is not None else time_str_to_ms(str(other.get("start", "00:00:00,000")))
+            oe_ms = int(other.get("end_ms")) if other.get("end_ms") is not None else time_str_to_ms(str(other.get("end", "00:00:00,000")))
+            if source_start_ms < oe_ms and source_end_ms > os_ms:
+                Toast.show_warning(
+                    self,
+                    f"Cảnh báo: Câu mới giao với câu #{other.get('stt', i + 1)} (vẫn giữ nguyên các câu hiện có).",
+                )
+                break
+
+        insert_idx = len(segs)
+        for i, seg in enumerate(segs):
+            s_ms = int(seg.get("start_ms")) if seg.get("start_ms") is not None else time_str_to_ms(str(seg.get("start", "00:00:00,000")))
+            if s_ms > source_start_ms:
+                insert_idx = i
+                break
+
+        cmd = AddCommand(insert_idx, int(source_start_ms), int(source_end_ms), segs, text=text)
+        # Ensure string SRT formatting consistency when project uses SRT string fields
+        if isinstance(cmd.new_segment.get("start"), int):
+            cmd.new_segment["start"] = self.sub_editor.ms_to_time_str(source_start_ms)
+            cmd.new_segment["end"] = self.sub_editor.ms_to_time_str(source_end_ms)
+            cmd.new_segment["start_ms"] = int(source_start_ms)
+            cmd.new_segment["end_ms"] = int(source_end_ms)
+
+        new_seg_id = str(cmd.new_segment.get("id") or "")
+        page = getattr(self, "page_subtitle_review", None)
+        if page is not None:
+            # Invalidate timeline coverage overlapping newly added speech & resolve matching open missing-speech issues
+            page.review_state.invalidate_timeline_range(
+                int(source_start_ms), int(source_end_ms), invalidate_audio=True
+            )
+            if new_seg_id:
+                for issue in page.review_state.missing_speech_issues:
+                    if issue.is_open and issue.source_start_ms < source_end_ms and issue.source_end_ms > source_start_ms:
+                        page.review_state.resolve_missing_speech_issue(issue.issue_id, new_seg_id)
+
+        if new_seg_id:
+            self._review_pending_added_seg_id = new_seg_id
+        self.undo_manager.push(cmd)
+        self._review_pending_added_seg_id = None
+        self._persist_review_sidecar_if_possible(user_initiated=True)
+
+    def _refresh_export_qc_warning(self):
+        """Recompute latest QC metrics and update Export Center soft warning (never locks export)."""
+        page_export = getattr(self, "page_export", None)
+        page_review = getattr(self, "page_subtitle_review", None)
+        if page_export is None or page_review is None or not hasattr(page_export, "update_qc_summary"):
+            return None
+        self._reconcile_review_qc_state(save_sidecar=False, refresh_export=False)
+        segs = getattr(getattr(self, "sub_editor", None), "all_segments", []) or []
+        dur_ms = self._get_current_video_duration_ms() if hasattr(self, "_get_current_video_duration_ms") else 0
+        metrics = page_review.review_state.compute_metrics(segs, dur_ms)
+        page_export.update_qc_summary(metrics)
+        return metrics
 
     def _close_other_floating_dialogs(self, except_dialog=None):
         """Đảm bảo chỉ có một bảng/hộp thoại nổi được mở tại một thời điểm."""
@@ -3687,7 +6312,13 @@ class MainWindow(QMainWindow):
                     if hasattr(panel, "chk_condition_on_previous_text")
                     else True
                 )
-                vad_banner.setText(f"VAD: {preset_short} · {min_sil}ms / {thresh:.2f}")
+                moan_filter = (
+                    panel.chk_moan_filter.isChecked()
+                    if hasattr(panel, "chk_moan_filter")
+                    else False
+                )
+                moan_suffix = " · Lọc rên" if moan_filter else ""
+                vad_banner.setText(f"VAD: {preset_short} · {min_sil}ms / {thresh:.2f}{moan_suffix}")
                 vad_banner.setToolTip(
                     f"ASR / VAD Preset: {preset_short}\n"
                     f"• Min Silence: {min_sil} ms\n"
@@ -3696,6 +6327,7 @@ class MainWindow(QMainWindow):
                     f"• Max Speech: {max_sp:.1f} s\n"
                     f"• Giữ ngữ cảnh câu trước (Large-v3): {'Bật' if cond_prev else 'Tắt'}\n"
                     f"• Áp dụng cho Quét lại & Gen câu chọn: {'Bật' if apply_rescan else 'Tắt'}\n"
+                    f"• Lọc tiếng rên / thở: {'Bật' if moan_filter else 'Tắt'}\n"
                     "Nhấn để mở bảng Cấu hình ASR / VAD & Thông số."
                 )
         except Exception:
@@ -3721,9 +6353,26 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    @staticmethod
+    def _extract_dropped_srt_paths(mime_data) -> list[str]:
+        if mime_data is None or not mime_data.hasUrls():
+            return []
+        paths: list[str] = []
+        for u in mime_data.urls():
+            local_path = u.toLocalFile()
+            if local_path and local_path.lower().endswith(".srt") and os.path.isfile(local_path):
+                paths.append(local_path)
+        return paths
+
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
-            event.accept()
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
         else:
             event.ignore()
 
@@ -3733,6 +6382,17 @@ class MainWindow(QMainWindow):
     def dropEvent(self, event):
         event.accept()
         urls = event.mimeData().urls()
+
+        # Kiểm tra nếu người dùng kéo thả file bản dịch .srt vào bất kỳ đâu trên cửa sổ app
+        srt_paths = self._extract_dropped_srt_paths(event.mimeData())
+        if srt_paths:
+            try:
+                self._handle_dropped_srt_paths(srt_paths)
+            except Exception as drop_exc:
+                if hasattr(self, "append_log"):
+                    self.append_log(f"[SRT Drop] Lỗi khi nạp file SRT kéo thả: {drop_exc}")
+                Toast.show_error(self, f"Lỗi khi nạp file SRT kéo thả: {drop_exc}")
+            return
 
         # Kiểm tra nếu người dùng kéo thả thư mục chứa video
         for u in urls:
@@ -3802,13 +6462,16 @@ class MainWindow(QMainWindow):
         self.canonical_save_coordinator.set_enabled(bool(enabled))
         self.canonical_save_coordinator.set_delay_ms(delay)
         if "motion_preset" in s:
-            idx = self.page_settings.motion_preset_combo.findData(s["motion_preset"])
+            saved_preset = "shutter_ribbon" if s["motion_preset"] == "flip_ribbon" else s["motion_preset"]
+            idx = self.page_settings.motion_preset_combo.findData(saved_preset)
             if idx >= 0: self.page_settings.motion_preset_combo.setCurrentIndex(idx)
         if "sub_appear" in s:
-            idx = self.page_settings.appear_combo.findData(s["sub_appear"])
+            saved_appear = "shutter_in" if s["sub_appear"] == "flip_in" else s["sub_appear"]
+            idx = self.page_settings.appear_combo.findData(saved_appear)
             if idx >= 0: self.page_settings.appear_combo.setCurrentIndex(idx)
         if "sub_disappear" in s:
-            idx = self.page_settings.disappear_combo.findData(s["sub_disappear"])
+            saved_disappear = "shutter_out" if s["sub_disappear"] == "flip_out" else s["sub_disappear"]
+            idx = self.page_settings.disappear_combo.findData(saved_disappear)
             if idx >= 0: self.page_settings.disappear_combo.setCurrentIndex(idx)
         if "text_effect" in s:
             idx = self.page_settings.text_effect_combo.findData(s["text_effect"])
@@ -3851,6 +6514,63 @@ class MainWindow(QMainWindow):
             self.page_settings.font_combo.setCurrentText(s["font_name"])
         if "font_size" in s:
             self.page_settings.size_spin.setValue(s["font_size"])
+        if "auto_audio_style" in s and hasattr(self.page_settings, "chk_auto_audio_style"):
+            self.page_settings.chk_auto_audio_style.blockSignals(True)
+            self.page_settings.chk_auto_audio_style.setChecked(bool(s["auto_audio_style"]))
+            self.page_settings.chk_auto_audio_style.blockSignals(False)
+        chk_batch_timing = getattr(getattr(self, "page_export", None), "chk_batch_import_apply_timing", None)
+        if "batch_import_apply_timing" in s and chk_batch_timing is not None:
+            chk_batch_timing.blockSignals(True)
+            chk_batch_timing.setChecked(bool(s["batch_import_apply_timing"]))
+            chk_batch_timing.blockSignals(False)
+        chk_batch_gaps = getattr(getattr(self, "page_export", None), "chk_batch_export_include_gaps", None)
+        if "batch_export_include_gaps" in s and chk_batch_gaps is not None:
+            chk_batch_gaps.blockSignals(True)
+            chk_batch_gaps.setChecked(bool(s["batch_export_include_gaps"]))
+            chk_batch_gaps.blockSignals(False)
+        chk_drop_cleanup = getattr(getattr(self, "page_export", None), "chk_batch_drop_auto_cleanup", None)
+        spin_drop_delay = getattr(getattr(self, "page_export", None), "spin_batch_drop_cleanup_delay_sec", None)
+        if chk_drop_cleanup is not None and "batch_drop_auto_cleanup" in s:
+            enabled = bool(s["batch_drop_auto_cleanup"])
+            chk_drop_cleanup.blockSignals(True)
+            chk_drop_cleanup.setChecked(enabled)
+            chk_drop_cleanup.blockSignals(False)
+            if spin_drop_delay is not None:
+                spin_drop_delay.setEnabled(enabled)
+        if spin_drop_delay is not None and "batch_drop_cleanup_delay_sec" in s:
+            try:
+                delay_val = max(5, min(60, int(s["batch_drop_cleanup_delay_sec"])))
+            except (TypeError, ValueError):
+                delay_val = 20
+            spin_drop_delay.blockSignals(True)
+            spin_drop_delay.setValue(delay_val)
+            spin_drop_delay.blockSignals(False)
+        gen_panel = getattr(self, "generation_panel", None)
+        if gen_panel is not None and any(
+            k in s for k in ("asr_model_size", "asr_specialized_model", "asr_compute_type")
+        ):
+            gen_panel._restoring_timing_settings = True
+            try:
+                if "asr_model_size" in s and hasattr(gen_panel, "cmb_model"):
+                    idx = gen_panel.cmb_model.findData(s["asr_model_size"])
+                    if idx >= 0:
+                        gen_panel.cmb_model.setCurrentIndex(idx)
+                if "asr_specialized_model" in s and hasattr(gen_panel, "cmb_specialized_model"):
+                    idx = gen_panel.cmb_specialized_model.findData(s["asr_specialized_model"])
+                    if idx >= 0:
+                        gen_panel.cmb_specialized_model.setCurrentIndex(idx)
+                if "asr_compute_type" in s and hasattr(gen_panel, "cmb_compute"):
+                    idx = gen_panel.cmb_compute.findData(s["asr_compute_type"])
+                    if idx >= 0:
+                        gen_panel.cmb_compute.setCurrentIndex(idx)
+                if hasattr(gen_panel, "_on_model_selection_changed"):
+                    gen_panel._on_model_selection_changed(apply_vad_defaults=False)
+                if hasattr(gen_panel, "_sync_model_box_exclusivity"):
+                    gen_panel._sync_model_box_exclusivity()
+            finally:
+                gen_panel._restoring_timing_settings = False
+            if hasattr(self, "_refresh_workspace_model_banner"):
+                self._refresh_workspace_model_banner()
 
     def _persist_canonical_setting(self, key, value):
         if key == "output_dir" and isinstance(value, str):
@@ -3962,9 +6682,13 @@ class MainWindow(QMainWindow):
         self.page_settings.text_effect_combo.blockSignals(True)
 
         preset_values = {
-            "minimal": ("fade", "fade", "normal"),
-            "standard": ("fade", "fade", "normal"),
-            "dynamic": ("rise", "drop", "highlight"),
+            "silk_shimmer": ("wipe_right", "wipe_out", "shimmer"),
+            "smooth_reader": ("curtain_open", "curtain_close", "smooth_word_fade"),
+            "lead_focus": ("drop_in", "rise_out", "lead_spark"),
+            "shutter_ribbon": ("shutter_in", "shutter_out", "ribbon_sweep"),
+            "glitch_snap_preset": ("glitch_snap", "glitch_cut", "normal"),
+            "visual_novel": ("wipe_right", "wipe_out", "typewriter"),
+            "slide_breeze": ("slide_left", "slide_right", "normal"),
             "off": ("instant", "instant", "normal"),
         }.get(preset)
         if preset_values:
@@ -3972,7 +6696,9 @@ class MainWindow(QMainWindow):
                 (self.page_settings.appear_combo, self.page_settings.disappear_combo, self.page_settings.text_effect_combo),
                 preset_values,
             ):
-                combo.setCurrentIndex(combo.findData(value))
+                idx = combo.findData(value)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
 
         self.page_settings.appear_combo.blockSignals(False)
         self.page_settings.disappear_combo.blockSignals(False)
@@ -3993,32 +6719,56 @@ class MainWindow(QMainWindow):
             self.video_player.anim_config.enabled = False
         else:
             self.video_player.anim_config.enabled = True
-            self.video_player.anim_config.fade_in_ms = 120 if preset == "minimal" else (200 if preset == "dynamic" else 160)
-            self.video_player.anim_config.fade_out_ms = 120 if preset == "minimal" else (200 if preset == "dynamic" else 160)
+            fade_timings = {
+                "silk_shimmer": (170, 150),
+                "smooth_reader": (160, 140),
+                "lead_focus": (160, 150),
+                "shutter_ribbon": (160, 140),
+                "glitch_snap_preset": (100, 90),
+                "visual_novel": (100, 130),
+                "slide_breeze": (180, 160),
+            }
+            fin, fout = fade_timings.get(preset, (160, 140))
+            self.video_player.anim_config.fade_in_ms = fin
+            self.video_player.anim_config.fade_out_ms = fout
 
         appear_map = {
-            "fade": SubtitleAppearMode.FADE,
-            "rise": SubtitleAppearMode.RISE,
+            "wipe_right": SubtitleAppearMode.WIPE_RIGHT,
+            "curtain_open": SubtitleAppearMode.CURTAIN_OPEN,
+            "shutter_in": SubtitleAppearMode.SHUTTER_IN,
+            "glitch_snap": SubtitleAppearMode.GLITCH_SNAP,
+            "slide_left": SubtitleAppearMode.SLIDE_LEFT,
+            "drop_in": SubtitleAppearMode.DROP_IN,
             "instant": SubtitleAppearMode.INSTANT,
-            "reveal": SubtitleAppearMode.REVEAL
         }
-        self.video_player.anim_config.appear_mode = appear_map.get(appear, SubtitleAppearMode.FADE)
+        self.video_player.anim_config.appear_mode = appear_map.get(appear, SubtitleAppearMode.WIPE_RIGHT)
 
         disappear_map = {
-            "fade": SubtitleDisappearMode.FADE,
-            "drop": SubtitleDisappearMode.DROP,
-            "instant": SubtitleDisappearMode.INSTANT
+            "wipe_out": SubtitleDisappearMode.WIPE_OUT,
+            "curtain_close": SubtitleDisappearMode.CURTAIN_CLOSE,
+            "shutter_out": SubtitleDisappearMode.SHUTTER_OUT,
+            "glitch_cut": SubtitleDisappearMode.GLITCH_CUT,
+            "rise_out": SubtitleDisappearMode.RISE_OUT,
+            "slide_right": SubtitleDisappearMode.SLIDE_RIGHT,
+            "instant": SubtitleDisappearMode.INSTANT,
         }
-        self.video_player.anim_config.disappear_mode = disappear_map.get(disappear, SubtitleDisappearMode.FADE)
+        self.video_player.anim_config.disappear_mode = disappear_map.get(disappear, SubtitleDisappearMode.WIPE_OUT)
 
         effect_map = {
             "normal": SubtitleTextEffect.NORMAL,
-            "reveal": SubtitleTextEffect.REVEAL,
-            "highlight": SubtitleTextEffect.HIGHLIGHT
+            "shimmer": SubtitleTextEffect.SHIMMER,
+            "smooth_word_fade": SubtitleTextEffect.SMOOTH_WORD_FADE,
+            "lead_spark": SubtitleTextEffect.LEAD_SPARK,
+            "ribbon_sweep": SubtitleTextEffect.RIBBON_SWEEP,
+            "typewriter": SubtitleTextEffect.TYPEWRITER,
         }
         self.video_player.anim_config.text_effect = effect_map.get(effect, SubtitleTextEffect.NORMAL)
 
         self.video_player.anim_controller.update_config(self.video_player.anim_config)
+        if hasattr(self.video_player, "subtitle_overlay") and self.video_player.subtitle_overlay:
+            self.video_player.subtitle_overlay.update()
+        if hasattr(self, "_reconcile_review_qc_state"):
+            self._reconcile_review_qc_state(save_sidecar=True)
 
     def update_hardware_info(self):
         try:
@@ -4113,10 +6863,28 @@ class MainWindow(QMainWindow):
             if reply == QMessageBox.Save and not self.action_save_project():
                 return
 
-        self.cancel_processing()
+        if callable(getattr(self, "cancel_processing", None)):
+            self.cancel_processing()
+        # Flush active/dirty Review sidecar before clear_queue wipes sub_editor.all_segments
+        prev_rev_dir = getattr(self, "_review_bound_project_dir", None)
+        page_rev = getattr(self, "page_subtitle_review", None)
+        if (
+            prev_rev_dir
+            and page_rev is not None
+            and (page_rev.has_active_session() or getattr(self, "_review_sidecar_dirty", False))
+            and not getattr(self, "_pending_review_restore", None)
+            and hasattr(self, "_persist_review_sidecar_if_possible")
+        ):
+            self._persist_review_sidecar_if_possible(
+                user_initiated=True,
+                target_project_dir=prev_rev_dir,
+                notify_on_error=True,
+            )
         self._queue_project_dirs.clear()
         self.queue_mgr.clear_queue()
         self.project_service.close_project()
+        if hasattr(self, "_load_or_reset_review_state_for_project"):
+            self._load_or_reset_review_state_for_project()
         self.revision_tracker.reset_for_new_document()
         coordinator = getattr(self, "autosave_coordinator", None)
         if coordinator:
@@ -4292,6 +7060,8 @@ class MainWindow(QMainWindow):
 
         if getattr(self, "quality_inspector_panel", None):
             self.quality_inspector_panel.set_segments(self.sub_editor.all_segments)
+        if hasattr(self, "_load_or_reset_review_state_for_project"):
+            self._load_or_reset_review_state_for_project()
 
     def _start_waveform_load(self, vid_path: str, item_ref: str | None = None):
         """Extract audio waveform peaks in a daemon thread and dispatch to main thread."""
@@ -4316,6 +7086,15 @@ class MainWindow(QMainWindow):
                     peaks = WaveformService.generate_waveform_peaks(vid_path)
                 except (OSError, RuntimeError, ValueError) as e:
                     print(f"[ERROR-WAVEFORM] Waveform extraction failed: {e}", file=sys.stderr)
+
+                try:
+                    jog_pcm = WaveformService.load_or_extract_jog_pcm(vid_path)
+                    if jog_pcm is not None:
+                        if not hasattr(self, "_pending_jog_pcm"):
+                            self._pending_jog_pcm = {}
+                        self._pending_jog_pcm[os.path.normpath(vid_path).casefold()] = jog_pcm
+                except Exception:
+                    pass
 
                 if duration_ms <= 0 and peaks is not None and len(peaks) > 0:
                     duration_ms = int((len(peaks) / 100.0) * 1000)
@@ -4360,6 +7139,22 @@ class MainWindow(QMainWindow):
                     if reply == QMessageBox.Save and not self.action_save_project():
                         return False
 
+        if was_active:
+            prev_rev_dir = getattr(self, "_review_bound_project_dir", None)
+            page_rev = getattr(self, "page_subtitle_review", None)
+            if (
+                prev_rev_dir
+                and page_rev is not None
+                and (page_rev.has_active_session() or getattr(self, "_review_sidecar_dirty", False))
+                and not getattr(self, "_pending_review_restore", None)
+                and hasattr(self, "_persist_review_sidecar_if_possible")
+            ):
+                self._persist_review_sidecar_if_possible(
+                    user_initiated=True,
+                    target_project_dir=prev_rev_dir,
+                    notify_on_error=True,
+                )
+
         self._queue_removal_was_active = was_active
         try:
             self.queue_mgr.remove_video(item_key)
@@ -4376,7 +7171,8 @@ class MainWindow(QMainWindow):
                 self.worker.cancel()
                 self._cleanup_ui_after_task()
         if not items:
-            self.cancel_processing()
+            if callable(getattr(self, "cancel_processing", None)):
+                self.cancel_processing()
             coordinator = getattr(self, "autosave_coordinator", None)
             if coordinator:
                 coordinator.clear_session()
@@ -4384,6 +7180,8 @@ class MainWindow(QMainWindow):
             if canonical:
                 canonical.cancel_pending()
             self.project_service.close_project()
+            if hasattr(self, "_load_or_reset_review_state_for_project"):
+                self._load_or_reset_review_state_for_project()
             self.revision_tracker.reset_for_new_document()
             recovery_manager = getattr(self, "recovery_manager", None)
             if recovery_manager:
@@ -4433,6 +7231,8 @@ class MainWindow(QMainWindow):
         self.video_player.sub_controller.load_srt(draft_path)
         if getattr(self, "quality_inspector_panel", None):
             self.quality_inspector_panel.set_segments(self.sub_editor.all_segments)
+        if hasattr(self, "_load_or_reset_review_state_for_project"):
+            self._load_or_reset_review_state_for_project()
         if getattr(self, "timeline_controller", None):
             self.timeline_controller.sync_from_editor_segments(self.sub_editor.all_segments)
 
@@ -4442,7 +7242,14 @@ class MainWindow(QMainWindow):
             Toast.show_info(self, f"Đã nạp bản nháp: {draft_filename}")
         return True
 
+    def _get_hardsub_animation_config(self):
+        import copy
+        cfg = getattr(getattr(self, "video_player", None), "anim_config", None)
+        return copy.copy(cfg) if cfg is not None else None
+
     def _trigger_export_hardsub(self):
+        if hasattr(self, "_refresh_export_qc_warning"):
+            self._refresh_export_qc_warning()
         if not self.queue_mgr.active_vid:
             Toast.show_error(self, "Vui lòng chọn video từ Workspace để hardsub.")
             return
@@ -4522,6 +7329,7 @@ class MainWindow(QMainWindow):
             project_state=getattr(getattr(self.project_service, "current_project", None), "state", None),
             segments=getattr(self.sub_editor, "all_segments", None),
             outline_width=outline_w,
+            animation_config=self._get_hardsub_animation_config(),
         )
         self.worker.progress_signal.connect(self.update_progress)
         self.worker.log_signal.connect(self.append_log)
@@ -4561,6 +7369,9 @@ class MainWindow(QMainWindow):
         )
         self.subtitle_generation_service.on_batch_complete = (
             self._on_generation_batch_sync
+        )
+        self.subtitle_generation_service.on_segment_streamed = (
+            lambda seg: self._on_live_segment_streamed(seg, is_timing=False)
         )
 
     def _current_range_segments(self):
@@ -4747,6 +7558,11 @@ class MainWindow(QMainWindow):
                 if gen_panel is not None and hasattr(gen_panel, "chk_condition_on_previous_text")
                 else True
             )
+            queue_moan_filter = (
+                bool(gen_panel.chk_moan_filter.isChecked())
+                if gen_panel is not None and hasattr(gen_panel, "chk_moan_filter")
+                else False
+            )
             request = SubtitleGenerationRequest(
                 request_id=str(uuid.uuid4()),
                 project_id=project.project_id,
@@ -4766,6 +7582,7 @@ class MainWindow(QMainWindow):
                 vad_speech_pad_ms=300,
                 min_speech_duration_ms=120,
                 speech_filter=True,
+                moan_filter=queue_moan_filter,
                 reference_context=ref_story_summary,
                 hotwords=hotwords,
                 patience=1.5,
@@ -4832,6 +7649,7 @@ class MainWindow(QMainWindow):
             project_state=getattr(getattr(self.project_service, "current_project", None), "state", None),
             segments=getattr(self.sub_editor, "all_segments", None),
             outline_width=outline_w,
+            animation_config=self._get_hardsub_animation_config(),
         )
         self.worker.progress_signal.connect(self.update_progress)
         self.worker.log_signal.connect(self.append_log)
@@ -4907,6 +7725,7 @@ class MainWindow(QMainWindow):
             project_state=getattr(getattr(self.project_service, "current_project", None), "state", None),
             segments=getattr(self.sub_editor, "all_segments", None),
             outline_width=outline_w,
+            animation_config=self._get_hardsub_animation_config(),
         )
         self.worker.progress_signal.connect(self.update_progress)
         self.worker.log_signal.connect(self.append_log)
@@ -4917,8 +7736,19 @@ class MainWindow(QMainWindow):
     # ==========================================================
     # [SPRINT 9] REAL-TIME SUBTITLE GENERATION SYNC
     # ==========================================================
+    def _release_idle_whisper_vram(self) -> None:
+        """Unload idle Faster-Whisper services before launching a new GPU ASR worker."""
+        svc = getattr(self, "subtitle_whisper_service", None)
+        if svc is not None and callable(getattr(svc, "unload_model", None)):
+            svc.unload_model()
+        gen_svc = getattr(self, "subtitle_generation_service", None)
+        gen_whisper = getattr(gen_svc, "whisper_service", None) if gen_svc is not None else None
+        if gen_whisper is not None and callable(getattr(gen_whisper, "unload_model", None)):
+            gen_whisper.unload_model()
+
     def _start_timing_draft(self, batch_minutes: int, settings: dict):
         """Start the legacy VAD-only draft pipeline from the new panel."""
+        self._release_idle_whisper_vram()
         if hasattr(self, "timeline_widget") and hasattr(self.timeline_widget, "set_generation_busy"):
             self.timeline_widget.set_generation_busy(True)
         try:
@@ -4943,6 +7773,7 @@ class MainWindow(QMainWindow):
 
     def _resume_timing_draft(self, batch_minutes: int, settings: dict):
         """Continue the Timing checkpoint without entering the ASR pipeline."""
+        self._release_idle_whisper_vram()
         if hasattr(self, "timeline_widget") and hasattr(self.timeline_widget, "set_generation_busy"):
             self.timeline_widget.set_generation_busy(True)
         try:
@@ -5017,14 +7848,54 @@ class MainWindow(QMainWindow):
                 if hasattr(self, "progress_bar") and self.progress_bar:
                     self.progress_bar.setValue(100)
                 QTimer.singleShot(800, self._reset_generation_progress_bars)
+                if hasattr(self.generation_panel, "_schedule_status_auto_clear"):
+                    self.generation_panel._schedule_status_auto_clear(4000)
             elif status in {"READY", "IDLE"}:
                 QTimer.singleShot(800, self._reset_generation_progress_bars)
+                if hasattr(self.generation_panel, "_schedule_status_auto_clear"):
+                    self.generation_panel._schedule_status_auto_clear(4000)
             else:
+                if hasattr(self.generation_panel, "_cancel_status_auto_clear"):
+                    self.generation_panel._cancel_status_auto_clear()
                 self._reset_generation_progress_bars()
         else:
             self.generation_panel._set_ui_state_running()
             if status == "RUNNING":
                 self._on_timing_progress(0, message)
+
+    def _on_live_segment_streamed(self, seg_dict: dict, *, is_timing: bool = False):
+        """Show each newly generated timing/subtitle segment in Editor & Timeline immediately."""
+        if not isinstance(seg_dict, dict):
+            return
+        project = self.project_service.current_project
+        active_video = getattr(self.queue_mgr, "active_vid", None)
+        if project and active_video and not self.project_service.is_current_project_for_video(active_video):
+            return
+        start_ms = int(seg_dict.get("start_ms", 0) or 0)
+        end_ms = int(seg_dict.get("end_ms", 0) or 0)
+        if end_ms <= start_ms:
+            return
+        text = str(seg_dict.get("text", "") or "").strip()
+        if hasattr(self.sub_editor, "upsert_streamed_segment"):
+            self.sub_editor.upsert_streamed_segment(
+                start_ms, end_ms, text, is_timing=is_timing
+            )
+        duration_ms = getattr(getattr(self, "generation_panel", None), "video_duration_ms", 0) or 0
+        if duration_ms <= 0 and hasattr(self, "video_player") and hasattr(self.video_player, "player"):
+            duration_ms = self.video_player.player.duration()
+        if duration_ms <= 0:
+            duration_ms = 3600000
+        if hasattr(self, "timeline_data_provider") and hasattr(self, "timeline_widget"):
+            self.timeline_data_provider.load_runtime_data(
+                self.sub_editor.all_segments, duration_ms
+            )
+            self.timeline_widget.load_project_data(
+                duration_ms, self.timeline_data_provider.get_all_segments()
+            )
+        if getattr(self, "quality_inspector_panel", None):
+            self.quality_inspector_panel.set_segments(self.sub_editor.all_segments)
+        if hasattr(self, "_reconcile_review_qc_state"):
+            self._reconcile_review_qc_state(save_sidecar=True)
 
     def _on_timing_batch_completed(self, _added_count: int, _batch_size: int):
         """Load the committed timing SRT immediately after a successful batch."""
@@ -5180,10 +8051,13 @@ class MainWindow(QMainWindow):
             # [HYDRATION]
             if shadow and os.path.exists(shadow):
                 try:
+                    from core.runtime.translation_detector import VIETNAMESE_DIACRITICS_REGEX
                     from core.subtitle.subtitle_parser import parse_srt_content
                     from core.subtitle.hydration import hydrate_original_text
                     with open(shadow, "r", encoding="utf-8") as hf:
                         shadow_segs = parse_srt_content(hf.read())
+                    # Tránh tự ghi đè original_text bằng bản dịch khi _shadow.srt đã là tiếng Việt
+                    if not any(VIETNAMESE_DIACRITICS_REGEX.search(str(s.get("text", ""))) for s in shadow_segs):
                         hydrate_original_text(data["segments"], shadow_segs)
                 except Exception as e:
                     print(f"Hydration failed: {e}")
@@ -5209,10 +8083,12 @@ class MainWindow(QMainWindow):
                         if candidate:
                             shadow = candidate.path.replace(".sub.json", "_shadow.srt")
                             if os.path.exists(shadow):
+                                from core.runtime.translation_detector import VIETNAMESE_DIACRITICS_REGEX
                                 from core.subtitle.subtitle_parser import parse_srt_content
                                 from core.subtitle.hydration import hydrate_original_text
                                 with open(shadow, "r", encoding="utf-8") as hf:
                                     shadow_segs = parse_srt_content(hf.read())
+                                if not any(VIETNAMESE_DIACRITICS_REGEX.search(str(s.get("text", ""))) for s in shadow_segs):
                                     hydrate_original_text(self.sub_editor.all_segments, shadow_segs)
                 except Exception:
                     pass
@@ -5246,6 +8122,8 @@ class MainWindow(QMainWindow):
         self._apply_auto_audio_style_if_enabled()
         if getattr(self, "quality_inspector_panel", None):
             self.quality_inspector_panel.set_segments(self.sub_editor.all_segments)
+        if hasattr(self, "_reconcile_review_qc_state"):
+            self._reconcile_review_qc_state(save_sidecar=True)
 
         duration_ms = self.generation_panel.video_duration_ms
         if duration_ms <= 0 and hasattr(self.video_player, "player"):
@@ -5303,7 +8181,31 @@ class MainWindow(QMainWindow):
         return None
 
     def _apply_auto_audio_style_if_enabled(self) -> bool:
-        return False
+        chk = getattr(getattr(self, "page_settings", None), "chk_auto_audio_style", None)
+        if not chk or not chk.isChecked():
+            return False
+        video_path = self.get_current_video_path()
+        if not video_path and hasattr(self, "generation_panel"):
+            req = getattr(self.generation_panel.generation_service, "current_request", None)
+            video_path = getattr(req, "video_path", None)
+        if not video_path or not os.path.exists(video_path):
+            return False
+        if not getattr(self, "sub_editor", None) or not self.sub_editor.all_segments:
+            return False
+        try:
+            from core.subtitle.audio_energy_analyzer import AudioEnergyAnalyzer
+
+            peaks = AudioEnergyAnalyzer.get_peaks_data(video_path)
+            AudioEnergyAnalyzer.analyze_segments(peaks, self.sub_editor.all_segments)
+            self.sub_editor.render_page()
+            self.sub_editor.save_draft(silent=True)
+            if hasattr(self, "video_player") and self.video_player and hasattr(self.video_player, "refresh_current_subtitle"):
+                self.video_player.refresh_current_subtitle()
+            Toast.show_success(self, "⚡ Đã tự động tối ưu Style phụ đề theo năng lượng âm thanh.")
+            return True
+        except Exception as e:
+            print(f"[AutoAudioStyle] Lỗi phân tích âm thanh: {e}")
+            return False
 
     def on_hardsub_finished(self, msg, out_video_path):
         from core.project.artifact_types import ArtifactType
@@ -5341,11 +8243,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'total_batch_items') and self.total_batch_items > 0:
             base_p = ((self.current_batch_index - 1) / self.total_batch_items) * 100
             global_val = int(base_p + (val / self.total_batch_items))
-        self.progress_anim.stop()
-        self.progress_anim.setStartValue(self.progress_bar.value())
-        self.progress_anim.setEndValue(global_val)
-        self.progress_anim.start()
-        self.page_dashboard.quick_progress.setValue(global_val)
+        self.progress_bar.setValue(int(global_val))
+        self.page_dashboard.quick_progress.setValue(int(global_val))
         if msg:
             self.lbl_speed_eta.setText(msg)
 
@@ -5364,9 +8263,11 @@ class MainWindow(QMainWindow):
         self.start_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
         self.page_dashboard.card_status_val.setText("Idle")
-        self.progress_anim.stop()
+        self.progress_bar.setValue(100)
         self.progress_bar.setValue(0)
-        
+        self.progress_bar.setFormat("0%")
+
+        self.page_dashboard.quick_progress.setValue(100)
         self.page_dashboard.quick_progress.setValue(0) 
         
         self.lbl_speed_eta.setText("Speed: 0.0x | ETA: --")
@@ -5588,6 +8489,8 @@ class MainWindow(QMainWindow):
         self.sub_editor.all_segments = copy.deepcopy(state.segments)
         if getattr(self, "quality_inspector_panel", None):
             self.quality_inspector_panel.set_segments(self.sub_editor.all_segments)
+        if hasattr(self, "_load_or_reset_review_state_for_project"):
+            self._load_or_reset_review_state_for_project()
 
         duration_ms = 0
         if linked and hasattr(self, "video_player"):
@@ -5635,12 +8538,10 @@ class MainWindow(QMainWindow):
                 "project_status", f"dirty state changed to {status_state}"
             )
 
-    def closeEvent(self, event):
-        if hasattr(self, "pip_window") and self.pip_window:
-            try:
-                self.pip_window.close()
-            except Exception:
-                pass
+    def confirm_close_preflight(self) -> bool:
+        """Run unsaved-changes Save/Discard/Cancel check BEFORE irreversible media teardown."""
+        if hasattr(self, "_flush_review_session_before_transition"):
+            self._flush_review_session_before_transition(reason="close")
         self._flush_canonical_save_before_close()
         if (
             self.project_service
@@ -5648,30 +8549,63 @@ class MainWindow(QMainWindow):
             and getattr(self, "revision_tracker", None)
             and self.revision_tracker.is_dirty
         ):
-                from PySide6.QtWidgets import QMessageBox
-                reply = QMessageBox.question(
-                    self, 
-                    "Lưu thay đổi?", 
-                    f"Dự án '{self.project_service.current_project.name}' có thay đổi chưa được lưu.\nBạn có muốn lưu lại trước khi thoát không?",
-                    QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
-                    QMessageBox.Save
-                )
-                
-                if reply == QMessageBox.Save:
-                    if self.action_save_project():
-                        self.recovery_manager.finalize_clean_shutdown()
-                    else:
-                        event.ignore()
-                        return
-                elif reply == QMessageBox.Discard:
-                    session = getattr(self.recovery_manager, "_active_session", None)
-                    if session:
-                        self.recovery_manager.discard_session(session.session_id)
-                elif reply == QMessageBox.Cancel:
-                    event.ignore()  
-                    return
+            from PySide6.QtWidgets import QMessageBox
+            reply = QMessageBox.question(
+                self,
+                "Lưu thay đổi?",
+                f"Dự án '{self.project_service.current_project.name}' có thay đổi chưa được lưu.\nBạn có muốn lưu lại trước khi thoát không?",
+                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+                QMessageBox.Save,
+            )
+            if reply == QMessageBox.Save:
+                if self.action_save_project():
+                    self.recovery_manager.finalize_clean_shutdown()
+                else:
+                    self._reload_requested = False
+                    self._reload_target_path = ""
+                    return False
+            elif reply == QMessageBox.Discard:
+                session = getattr(self.recovery_manager, "_active_session", None)
+                if session:
+                    self.recovery_manager.discard_session(session.session_id)
+            elif reply == QMessageBox.Cancel:
+                self._reload_requested = False
+                self._reload_target_path = ""
+                return False
         elif getattr(self, "recovery_manager", None):
             self.recovery_manager.finalize_clean_shutdown()
+
+        self._preflight_close_confirmed = True
+        return True
+
+    def closeEvent(self, event):
+        if not getattr(self, "_preflight_close_confirmed", False):
+            if not self.confirm_close_preflight():
+                event.ignore()
+                return
+        self._preflight_close_confirmed = False
+        rev_exp_w = getattr(self, "_review_export_worker", None)
+        if rev_exp_w is not None and rev_exp_w.isRunning():
+            try:
+                rev_exp_w.cancel()
+                rev_exp_w.wait(2000)
+            except Exception:
+                pass
+        if hasattr(self, "review_playlist_controller") and self.review_playlist_controller:
+            try:
+                self.review_playlist_controller.cancel(pause=True)
+            except Exception:
+                pass
+        if hasattr(self, "playback_coordinator") and self.playback_coordinator:
+            try:
+                self.playback_coordinator.shutdown()
+            except Exception:
+                pass
+        if hasattr(self, "pip_window") and self.pip_window:
+            try:
+                self.pip_window.close()
+            except Exception:
+                pass
 
         if getattr(self, "autosave_coordinator", None):
             self.autosave_coordinator.dispose()
@@ -5679,12 +8613,21 @@ class MainWindow(QMainWindow):
         if getattr(self, "_canonical_status_timer", None):
             self._canonical_status_timer.stop()
 
+        if getattr(self, "stats_timer", None):
+            try:
+                self.stats_timer.stop()
+            except Exception:
+                pass
+
         if getattr(self, "canonical_save_coordinator", None):
             self.canonical_save_coordinator.dispose()
 
+        if hasattr(self, "_cancel_pending_batch_drop_cleanups"):
+            self._cancel_pending_batch_drop_cleanups(user_cancelled=False)
+
         chosen_out_dir = self.page_export.out_edit.text().strip() or self.out_input.text().strip()
         settings = load_settings()
-        settings.update({
+        updates = {
             "output_dir": chosen_out_dir,
             "model_size": self.page_settings.model_combo.currentData(),
             "compute_type": self.page_settings.compute_combo.currentData(),
@@ -5695,12 +8638,89 @@ class MainWindow(QMainWindow):
             "font_size": self.page_settings.size_spin.value(),
             "canonical_auto_save_enabled": self.canonical_save_coordinator.enabled,
             "canonical_auto_save_delay_ms": self.canonical_save_coordinator.delay_ms,
-        })
+        }
+        for key, attr in (
+            ("motion_preset", "motion_preset_combo"),
+            ("sub_appear", "appear_combo"),
+            ("sub_disappear", "disappear_combo"),
+            ("text_effect", "text_effect_combo"),
+        ):
+            combo = getattr(self.page_settings, attr, None)
+            val = combo.currentData() if combo is not None and hasattr(combo, "currentData") else None
+            if isinstance(val, str) and val:
+                updates[key] = val
+        chk_auto_style = getattr(self.page_settings, "chk_auto_audio_style", None)
+        if chk_auto_style is not None and hasattr(chk_auto_style, "isChecked"):
+            checked_val = chk_auto_style.isChecked()
+            if isinstance(checked_val, bool):
+                updates["auto_audio_style"] = checked_val
+        chk_batch_timing = getattr(getattr(self, "page_export", None), "chk_batch_import_apply_timing", None)
+        if chk_batch_timing is not None and hasattr(chk_batch_timing, "isChecked"):
+            checked_val = chk_batch_timing.isChecked()
+            if isinstance(checked_val, bool):
+                updates["batch_import_apply_timing"] = checked_val
+        chk_batch_gaps = getattr(getattr(self, "page_export", None), "chk_batch_export_include_gaps", None)
+        if chk_batch_gaps is not None and hasattr(chk_batch_gaps, "isChecked"):
+            checked_val = chk_batch_gaps.isChecked()
+            if isinstance(checked_val, bool):
+                updates["batch_export_include_gaps"] = checked_val
+        chk_drop_cleanup = getattr(getattr(self, "page_export", None), "chk_batch_drop_auto_cleanup", None)
+        if chk_drop_cleanup is not None and hasattr(chk_drop_cleanup, "isChecked"):
+            checked_val = chk_drop_cleanup.isChecked()
+            if isinstance(checked_val, bool):
+                updates["batch_drop_auto_cleanup"] = checked_val
+        spin_drop_delay = getattr(getattr(self, "page_export", None), "spin_batch_drop_cleanup_delay_sec", None)
+        if spin_drop_delay is not None and hasattr(spin_drop_delay, "value"):
+            try:
+                updates["batch_drop_cleanup_delay_sec"] = max(5, min(60, int(spin_drop_delay.value())))
+            except (TypeError, ValueError):
+                pass
+        gen_panel = getattr(self, "generation_panel", None)
+        if gen_panel is not None and hasattr(gen_panel, "_combo_value"):
+            asr_model = gen_panel._combo_value(getattr(gen_panel, "cmb_model", None))
+            if isinstance(asr_model, str) and asr_model:
+                updates["asr_model_size"] = asr_model
+            if hasattr(gen_panel, "cmb_specialized_model"):
+                asr_spec = gen_panel._combo_value(gen_panel.cmb_specialized_model)
+                if isinstance(asr_spec, str):
+                    updates["asr_specialized_model"] = asr_spec
+            asr_compute = gen_panel._combo_value(getattr(gen_panel, "cmb_compute", None))
+            if isinstance(asr_compute, str) and asr_compute:
+                updates["asr_compute_type"] = asr_compute
+        settings.update(updates)
         save_settings(settings)
 
         if hasattr(self, 'worker') and self.worker and self.worker.isRunning():
             self.worker.cancel()
             self.worker.wait(1000)
+
+        vp = getattr(self, "video_player", None)
+        if vp is not None:
+            if callable(getattr(vp, "shutdown", None)):
+                try:
+                    vp.shutdown()
+                except Exception:
+                    pass
+            else:
+                tw_worker = getattr(vp, "_transcode_worker", None)
+                if tw_worker is not None:
+                    try:
+                        if callable(getattr(tw_worker, "cancel", None)):
+                            tw_worker.cancel()
+                        if callable(getattr(tw_worker, "isRunning", None)) and tw_worker.isRunning():
+                            tw_worker.wait(1000)
+                    except Exception:
+                        pass
+                if callable(getattr(vp, "cleanup", None)):
+                    try:
+                        vp.cleanup()
+                    except Exception:
+                        pass
+                elif hasattr(vp, "cleanup_filtered_audio"):
+                    try:
+                        vp.cleanup_filtered_audio()
+                    except Exception:
+                        pass
             
         try:
             app = QApplication.instance()
@@ -5723,6 +8743,8 @@ class MainWindow(QMainWindow):
         event.accept()
         
     def _trigger_export_softsub(self):
+        if hasattr(self, "_refresh_export_qc_warning"):
+            self._refresh_export_qc_warning()
         if not self.queue_mgr.active_vid:
             Toast.show_error(self, "Vui lòng chọn video để xuất phụ đề.")
             return
@@ -5820,39 +8842,209 @@ class MainWindow(QMainWindow):
             )
             if res != QMessageBox.Yes:
                 return
-        base_name = os.path.splitext(os.path.basename(getattr(self.queue_mgr, "active_vid", "") or "project"))[0]
-        out_dir = self.page_export.out_edit.text().strip() or self.output_dir or os.getcwd()
-        suggested_filename = f"{base_name}_batch_{start_num}_to_{end_num}.srt"
+        from core.media.segment_audio_exporter import (
+            AudioExportItem,
+            DEFAULT_EDGE_FADE_MS,
+            DEFAULT_MERGE_GAP_MS,
+            SegmentAudioExportWorker,
+            format_selected_export_basename,
+            normalize_audio_format,
+        )
+        from ui.SubEditor import ms_to_time_str, time_str_to_ms
+
+        page_export = getattr(self, "page_export", None)
+        chk_audio = getattr(page_export, "chk_batch_export_audio", None)
+        include_audio = bool(chk_audio and chk_audio.isChecked())
+        combo_fmt = getattr(page_export, "combo_batch_audio_format", None)
+        audio_format = str(combo_fmt.currentData() or "wav") if combo_fmt is not None else "wav"
+
+        stts = [int(seg.get("stt") or (start_idx + i + 1)) for i, seg in enumerate(target_segments)]
+        suggested_base = format_selected_export_basename(stts)
+        out_dir = (
+            (page_export.out_edit.text().strip() if page_export and hasattr(page_export, "out_edit") else "")
+            or getattr(self, "output_dir", "")
+            or os.getcwd()
+        )
+        suggested_filename = f"{suggested_base}.srt"
         default_path = os.path.join(out_dir, suggested_filename)
+        dialog_title = (
+            f"Xuất đợt dịch (SRT + Audio) từ câu #{start_num} đến #{end_num}"
+            if include_audio
+            else f"Xuất đợt dịch từ câu #{start_num} đến #{end_num}"
+        )
         save_path, _ = QFileDialog.getSaveFileName(
             self,
-            f"Xuất đợt dịch từ câu #{start_num} đến #{end_num}",
+            dialog_title,
             default_path,
-            "SRT Files (*.srt)"
+            "SRT Files (*.srt)",
         )
         if not save_path:
             return
-        # Tạo nội dung SRT độc lập
+        # Tạo nội dung SRT độc lập — giữ nguyên mốc thời gian gốc của từng câu, không cộng dồn duration của audio.
         srt_lines = []
+        audio_records: list[tuple[int, int, int]] = []
         for i, seg in enumerate(target_segments, 1):
-            s_time = seg.get("start", "00:00:00,000")
-            e_time = seg.get("end", "00:00:00,000")
-            if isinstance(s_time, (int, float)):
-                from ui.SubEditor import ms_to_time_str
-                s_time = ms_to_time_str(int(s_time))
-            if isinstance(e_time, (int, float)):
-                from ui.SubEditor import ms_to_time_str
-                e_time = ms_to_time_str(int(e_time))
+            raw_s = seg.get("start", seg.get("start_ms", "00:00:00,000"))
+            raw_e = seg.get("end", seg.get("end_ms", "00:00:00,000"))
+            s_ms = int(raw_s) if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool) else int(time_str_to_ms(str(raw_s or "00:00:00,000")))
+            e_ms = int(raw_e) if isinstance(raw_e, (int, float)) and not isinstance(raw_e, bool) else int(time_str_to_ms(str(raw_e or "00:00:00,000")))
+            s_time = ms_to_time_str(s_ms) if isinstance(raw_s, (int, float)) else str(raw_s)
+            e_time = ms_to_time_str(e_ms) if isinstance(raw_e, (int, float)) else str(raw_e)
             text = seg.get("original_text") or seg.get("text", "")
             if text == "[ Chưa có nội dung ]":
                 text = ""
             srt_lines.append(f"{i}\n{s_time} --> {e_time}\n{text}\n")
-        try:
-            from core.runtime.file_utils import atomic_save_text
-            atomic_save_text(save_path, "\n".join(srt_lines).strip() + "\n")
-            Toast.show_success(self, f"Đã xuất đợt dịch {len(target_segments)} câu (Câu #{start_num} ➔ #{end_num})!")
-        except OSError as e:
-            Toast.show_error(self, f"Không thể lưu file: {e}")
+            if 0 <= s_ms < e_ms:
+                audio_records.append((stts[i - 1], s_ms, e_ms))
+
+        srt_payload = "\n".join(srt_lines).strip() + "\n"
+
+        if not include_audio:
+            try:
+                from core.runtime.file_utils import atomic_save_text
+                atomic_save_text(save_path, srt_payload)
+                Toast.show_success(self, f"Đã xuất đợt dịch {len(target_segments)} câu (Câu #{start_num} ➔ #{end_num})!")
+            except OSError as e:
+                Toast.show_error(self, f"Không thể lưu file: {e}")
+            return
+
+        worker = getattr(self, "_audio_export_worker", None)
+        if worker is not None and worker.isRunning():
+            Toast.show_info(self, "Đang xuất âm thanh, vui lòng chờ hoàn tất.")
+            return
+
+        video_path = self._resolve_active_export_video_path()
+        if not video_path:
+            Toast.show_warning(
+                self,
+                "Không tìm thấy tệp video nguồn để xuất âm thanh. Bỏ chọn 'Xuất kèm Audio' nếu chỉ muốn xuất file .srt.",
+            )
+            return
+
+        if not audio_records:
+            Toast.show_warning(self, "Không có đoạn phụ đề nào có mốc thời gian hợp lệ để xuất âm thanh.")
+            return
+
+        audio_records.sort(key=lambda item: (item[0], item[1], item[2]))
+        fmt = normalize_audio_format(audio_format)
+        audio_path = f"{os.path.splitext(save_path)[0]}.{fmt}"
+        audio_filter, filter_mode_label = self._resolve_export_audio_filter()
+        chk_gaps = getattr(page_export, "chk_batch_export_include_gaps", None)
+        include_gaps = bool(chk_gaps and chk_gaps.isChecked())
+        export_items = [
+            AudioExportItem(stt, s_ms, e_ms, audio_path, fmt)
+            for stt, s_ms, e_ms in audio_records
+        ]
+        merge_output_path = audio_path if len(audio_records) > 1 else None
+        extra_gap_items: list[tuple[int, int, int]] = []
+        extra_gap_output_path: str | None = None
+        if include_gaps and len(audio_records) > 1:
+            gap_source = [(stt, s_ms, e_ms, "", []) for stt, s_ms, e_ms in audio_records]
+            gap_spans = MainWindow._collect_inter_segment_gap_spans(gap_source)
+            if gap_spans:
+                extra_gap_items = gap_spans
+                extra_gap_output_path = os.path.join(
+                    os.path.dirname(audio_path),
+                    f"gap_{os.path.basename(audio_path)}",
+                )
+
+        progress = None
+        if len(export_items) > 1:
+            from PySide6.QtWidgets import QProgressDialog
+
+            total_steps = len(export_items) + 1
+            progress = QProgressDialog(
+                f"Đang cắt & gộp 0/{len(export_items)} đoạn theo STT ({filter_mode_label})...",
+                "Hủy",
+                0,
+                total_steps,
+                self,
+            )
+            progress.setWindowTitle("Xuất đợt dịch (SRT + Audio)")
+            progress.setWindowModality(Qt.WindowModal)
+            progress.setMinimumDuration(0)
+            progress.setAutoClose(False)
+            progress.setAutoReset(False)
+            from ui.widgets.smooth_progress_bar import SmoothProgressBar
+            SmoothProgressBar.attach_to_dialog(progress, height=16, text_visible=False)
+            progress.show()
+
+        if page_export is not None and hasattr(page_export, "btn_export_batch"):
+            page_export.btn_export_batch.setEnabled(False)
+        if hasattr(self, "timeline_widget") and hasattr(self.timeline_widget, "export_audio_button"):
+            self.timeline_widget.export_audio_button.setEnabled(False)
+
+        worker_kwargs = {
+            "parent": self,
+            "merge_output_path": merge_output_path,
+            "merge_format": fmt,
+            "merge_gap_ms": DEFAULT_MERGE_GAP_MS,
+            "merge_edge_fade_ms": DEFAULT_EDGE_FADE_MS,
+            "audio_filter": audio_filter,
+        }
+        if extra_gap_items and extra_gap_output_path:
+            worker_kwargs["extra_gap_items"] = extra_gap_items
+            worker_kwargs["extra_gap_output_path"] = extra_gap_output_path
+        if hasattr(self, "_resolve_active_media_duration_ms"):
+            try:
+                dur_ms = int(self._resolve_active_media_duration_ms() or 0)
+                if dur_ms > 0:
+                    worker_kwargs["video_duration_ms"] = dur_ms
+            except (TypeError, ValueError):
+                pass
+
+        worker = SegmentAudioExportWorker(
+            video_path,
+            export_items,
+            **worker_kwargs,
+        )
+        self._audio_export_worker = worker
+
+        def _cleanup_worker(w=worker, dlg=progress):
+            if dlg is not None:
+                dlg.close()
+                dlg.deleteLater()
+            if getattr(self, "_audio_export_worker", None) is w:
+                self._audio_export_worker = None
+            if page_export is not None and hasattr(page_export, "btn_export_batch"):
+                page_export.btn_export_batch.setEnabled(True)
+            if hasattr(self, "timeline_widget") and hasattr(self.timeline_widget, "refresh_segment_focus"):
+                self.timeline_widget.refresh_segment_focus()
+
+        if progress is not None:
+            progress.canceled.connect(worker.cancel)
+            worker.progress_signal.connect(
+                lambda done, total, name, dlg=progress: (
+                    dlg.setValue(done),
+                    dlg.setLabelText(f"Đang xử lý {done}/{total}: {name}"),
+                )
+            )
+
+        def _on_finished(paths: list):
+            if getattr(worker, "_is_cancelled", False):
+                Toast.show_info(self, "Đã hủy xuất đợt dịch (SRT + Audio).")
+                return
+            if not paths:
+                return
+            try:
+                from core.runtime.file_utils import atomic_save_text
+                atomic_save_text(save_path, srt_payload)
+                exported_names = [os.path.basename(save_path)] + [os.path.basename(p) for p in paths]
+                Toast.show_success(
+                    self,
+                    f"Đã xuất {len(target_segments)} câu ({filter_mode_label}): "
+                    f"{' + '.join(exported_names)}",
+                )
+            except OSError as exc:
+                Toast.show_error(self, f"Đã xuất audio nhưng lỗi khi lưu SRT: {exc}")
+
+        def _on_error(err: str):
+            Toast.show_warning(self, f"Lỗi xuất âm thanh: {err}")
+
+        worker.finished_signal.connect(_on_finished)
+        worker.error_signal.connect(_on_error)
+        worker.finished.connect(_cleanup_worker)
+        worker.start()
 
     def _on_import_batch_translation_requested(self):
         if not getattr(self, "sub_editor", None) or not self.sub_editor.all_segments:
@@ -5867,59 +9059,898 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
-        from core.subtitle.subtitle_parser import parse_srt_content
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                parsed_segments = parse_srt_content(f.read())
-        except Exception as e:
-            Toast.show_error(self, f"Lỗi đọc file SRT: {e}")
+        self._import_batch_translation_from_paths([file_path], create_missing_timings=True)
+
+    def _choose_srt_drop_mode(
+        self,
+        *,
+        total_cues: int,
+        matched_count: int,
+        unmatched_count: int,
+        existing_count: int,
+        missing_in_range_count: int = 0,
+        missing_labels: list[str] | None = None,
+        range_start_ms: int = 0,
+        range_end_ms: int = 0,
+        apply_timing: bool = False,
+        auto_cleanup: bool | None = None,
+        cleanup_delay_sec: int = 20,
+        cleanup_file_count: int = 0,
+    ) -> tuple[str, int, bool, bool] | None:
+        if not self.isVisible():
+            return "merge", 0, False, bool(apply_timing)
+        from ui.dialogs.timing_sync_dialog import SrtDropModeDialog
+
+        selected = self._get_selected_editor_indices()
+        default_row = (selected[0] + 1) if selected else 1
+        dialog_kwargs = dict(
+            total_cues=total_cues,
+            matched_count=matched_count,
+            unmatched_count=unmatched_count,
+            existing_count=existing_count,
+            missing_in_range_count=missing_in_range_count,
+            missing_labels=missing_labels or [],
+            range_start_ms=range_start_ms,
+            range_end_ms=range_end_ms,
+            default_start_row=default_row,
+            apply_timing=apply_timing,
+            parent=self,
+        )
+        if auto_cleanup is not None:
+            dialog_kwargs["auto_cleanup"] = bool(auto_cleanup)
+            dialog_kwargs["cleanup_delay_sec"] = int(cleanup_delay_sec or 20)
+            dialog_kwargs["cleanup_file_count"] = int(cleanup_file_count or 0)
+        dialog = SrtDropModeDialog(**dialog_kwargs)
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        if auto_cleanup is not None and hasattr(dialog, "get_auto_cleanup"):
+            dlg_auto_cleanup = bool(dialog.get_auto_cleanup())
+            dlg_delay = (
+                max(5, min(60, int(dialog.get_cleanup_delay_sec())))
+                if hasattr(dialog, "get_cleanup_delay_sec")
+                else int(cleanup_delay_sec or 20)
+            )
+            page_export = getattr(self, "page_export", None)
+            chk_cleanup = getattr(page_export, "chk_batch_drop_auto_cleanup", None)
+            spin_delay = getattr(page_export, "spin_batch_drop_cleanup_delay_sec", None)
+            if chk_cleanup is not None:
+                chk_cleanup.blockSignals(True)
+                chk_cleanup.setChecked(dlg_auto_cleanup)
+                chk_cleanup.blockSignals(False)
+            if spin_delay is not None:
+                spin_delay.blockSignals(True)
+                spin_delay.setValue(dlg_delay)
+                spin_delay.setEnabled(dlg_auto_cleanup)
+                spin_delay.blockSignals(False)
+        choice = dialog.get_choice()
+        dlg_apply_timing = (
+            dialog.get_apply_timing()
+            if hasattr(dialog, "get_apply_timing")
+            else bool(apply_timing)
+        )
+        if len(choice) == 3:
+            mode, start_row, prune = choice
+            return mode, start_row, bool(prune), bool(dlg_apply_timing)
+        mode, start_row = choice
+        return mode, start_row, False, bool(dlg_apply_timing)
+
+    def _is_batch_drop_auto_cleanup_enabled(self) -> bool:
+        chk = getattr(getattr(self, "page_export", None), "chk_batch_drop_auto_cleanup", None)
+        return bool(chk and hasattr(chk, "isChecked") and chk.isChecked())
+
+    def _get_batch_drop_cleanup_delay_sec(self) -> int:
+        spin = getattr(getattr(self, "page_export", None), "spin_batch_drop_cleanup_delay_sec", None)
+        if spin is not None and hasattr(spin, "value"):
+            try:
+                return max(5, min(60, int(spin.value())))
+            except (TypeError, ValueError):
+                pass
+        return 20
+
+    def _collect_cleanup_protections(self) -> tuple[list[str], list[str]]:
+        protected_dirs: list[str] = []
+        protected_files: list[str] = []
+
+        def _add_path(target: list[str], val) -> None:
+            if isinstance(val, (str, os.PathLike)) and os.fspath(val):
+                target.append(os.fspath(val))
+
+        ps = getattr(self, "project_service", None)
+        if ps is not None:
+            _add_path(protected_dirs, getattr(ps, "project_dir", None))
+            cur_proj = getattr(ps, "current_project", None)
+            if cur_proj is not None:
+                _add_path(protected_dirs, getattr(cur_proj, "project_dir", None))
+                _add_path(protected_files, getattr(getattr(cur_proj, "source", None), "video_path", None))
+
+        if hasattr(self, "_resolve_active_export_video_path"):
+            _add_path(protected_files, self._resolve_active_export_video_path())
+
+        qm = getattr(self, "queue_mgr", None)
+        if qm is not None:
+            _add_path(protected_files, getattr(qm, "active_vid", None))
+
+        return protected_dirs, protected_files
+
+    def _preview_batch_drop_cleanup_count(self, srt_paths: list[str]) -> int:
+        protected_dirs, protected_files = self._collect_cleanup_protections()
+        seen: set[str] = set()
+        for raw_path in srt_paths or []:
+            if not raw_path:
+                continue
+            for companion in collect_batch_companion_files(
+                raw_path,
+                include_map=True,
+                protected_dirs=protected_dirs,
+                protected_files=protected_files,
+            ):
+                seen.add(os.path.normcase(os.path.realpath(os.fspath(companion))))
+        return len(seen)
+
+    def _handle_dropped_srt_paths(self, srt_paths: list[str]) -> int:
+        applied = self._import_batch_translation_from_paths(
+            srt_paths, create_missing_timings=True, from_drop=True
+        )
+        if applied and applied > 0 and self._is_batch_drop_auto_cleanup_enabled():
+            self._schedule_batch_drop_cleanup(srt_paths)
+        return int(applied or 0)
+
+    def _schedule_batch_drop_cleanup(self, srt_paths: list[str]) -> list[Path]:
+        protected_dirs, protected_files = self._collect_cleanup_protections()
+        pending_jobs = getattr(self, "_pending_batch_cleanup_jobs", None)
+        if pending_jobs is None:
+            pending_jobs = []
+            self._pending_batch_cleanup_jobs = pending_jobs
+
+        already_queued = {
+            os.path.normcase(os.path.realpath(os.fspath(f)))
+            for job in pending_jobs
+            for f in job.get("files", [])
+        }
+        collected: list[Path] = []
+        seen_batch: set[str] = set()
+        stems: list[str] = []
+
+        for raw_path in srt_paths:
+            if not raw_path:
+                continue
+            stem = Path(raw_path).stem
+            if stem and stem not in stems:
+                stems.append(stem)
+            for companion in collect_batch_companion_files(
+                raw_path,
+                include_map=True,
+                protected_dirs=protected_dirs,
+                protected_files=protected_files,
+            ):
+                key = os.path.normcase(os.path.realpath(os.fspath(companion)))
+                if key in already_queued or key in seen_batch:
+                    continue
+                seen_batch.add(key)
+                collected.append(companion)
+
+        if not collected:
+            return []
+
+        undo_index = None
+        undo_mgr = getattr(self, "undo_manager", None)
+        undo_stack = getattr(undo_mgr, "undo_stack", None) if undo_mgr is not None else None
+        if undo_stack is not None and hasattr(undo_stack, "index"):
+            try:
+                undo_index = int(undo_stack.index())
+            except Exception:
+                undo_index = None
+
+        delay_sec = self._get_batch_drop_cleanup_delay_sec()
+        label = ", ".join(stems) if stems else Path(collected[0]).stem
+        pending_jobs.append(
+            {
+                "id": uuid.uuid4().hex,
+                "label": label,
+                "files": collected,
+                "remaining_sec": delay_sec,
+                "undo_index": undo_index,
+            }
+        )
+        self._refresh_batch_cleanup_banner()
+        timer = getattr(self, "_batch_cleanup_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start()
+        return collected
+
+    def _refresh_batch_cleanup_banner(self) -> None:
+        bar = getattr(self, "batch_cleanup_bar", None)
+        lbl = getattr(self, "lbl_batch_cleanup_status", None)
+        jobs = getattr(self, "_pending_batch_cleanup_jobs", None) or []
+        if not jobs:
+            if bar is not None:
+                bar.hide()
             return
+
+        total_files = sum(len(job.get("files", [])) for job in jobs)
+        min_sec = min(max(0, int(job.get("remaining_sec", 0))) for job in jobs)
+        if len(jobs) == 1:
+            msg = (
+                f"Sẽ chuyển {total_files} file đợt \"{jobs[0]['label']}\" "
+                f"vào Thùng rác sau {min_sec}s"
+            )
+        else:
+            msg = (
+                f"Sẽ chuyển {total_files} file ({len(jobs)} đợt) "
+                f"vào Thùng rác (gần nhất sau {min_sec}s)"
+            )
+        if lbl is not None:
+            lbl.setText(msg)
+        if bar is not None:
+            bar.show()
+
+    def _execute_batch_cleanup_job(self, job: dict) -> None:
+        files = job.get("files") or []
+        label = job.get("label", "")
+        if not files:
+            return
+        deleted, failed = move_files_to_recycle_bin(files)
+        if hasattr(self, "append_log"):
+            if deleted:
+                names = ", ".join(p.name for p in deleted)
+                self.append_log(
+                    f"[Batch Drop Cleanup] Đã chuyển {len(deleted)} file đợt '{label}' vào Thùng rác: {names}"
+                )
+            for fpath, reason in failed:
+                self.append_log(
+                    f"[Batch Drop Cleanup] Không thể chuyển '{fpath.name}' vào Thùng rác: {reason}"
+                )
+        if failed and deleted:
+            Toast.show_warning(
+                self,
+                f"Đã chuyển {len(deleted)} file vào Thùng rác; {len(failed)} file bị khóa/lỗi.",
+            )
+        elif failed and not deleted:
+            Toast.show_warning(
+                self,
+                f"Không thể chuyển {len(failed)} file đợt \"{label}\" vào Thùng rác (đang được mở?).",
+            )
+        elif deleted:
+            Toast.show_info(
+                self,
+                f"Đã chuyển {len(deleted)} file đợt \"{label}\" vào Thùng rác.",
+            )
+
+    def _on_batch_cleanup_tick(self) -> None:
+        jobs = getattr(self, "_pending_batch_cleanup_jobs", None)
+        if not jobs:
+            timer = getattr(self, "_batch_cleanup_timer", None)
+            if timer is not None:
+                timer.stop()
+            self._refresh_batch_cleanup_banner()
+            return
+
+        due_jobs: list[dict] = []
+        remaining_jobs: list[dict] = []
+        for job in jobs:
+            job["remaining_sec"] = int(job.get("remaining_sec", 0)) - 1
+            if job["remaining_sec"] <= 0:
+                due_jobs.append(job)
+            else:
+                remaining_jobs.append(job)
+
+        self._pending_batch_cleanup_jobs = remaining_jobs
+        if not remaining_jobs:
+            timer = getattr(self, "_batch_cleanup_timer", None)
+            if timer is not None:
+                timer.stop()
+        self._refresh_batch_cleanup_banner()
+
+        for job in due_jobs:
+            self._execute_batch_cleanup_job(job)
+
+    def _on_undo_index_changed_for_cleanup(self, new_index: int) -> None:
+        jobs = getattr(self, "_pending_batch_cleanup_jobs", None)
+        if not jobs:
+            return
+        kept: list[dict] = []
+        cancelled: list[dict] = []
+        for job in jobs:
+            uidx = job.get("undo_index")
+            if uidx is not None and int(new_index) < int(uidx):
+                cancelled.append(job)
+            else:
+                kept.append(job)
+        if not cancelled:
+            return
+        self._pending_batch_cleanup_jobs = kept
+        if not kept:
+            timer = getattr(self, "_batch_cleanup_timer", None)
+            if timer is not None:
+                timer.stop()
+        self._refresh_batch_cleanup_banner()
+        if hasattr(self, "append_log"):
+            labels = ", ".join(j.get("label", "") for j in cancelled)
+            self.append_log(f"[Batch Drop Cleanup] Tự hủy xóa đợt '{labels}' do hoàn tác (Ctrl+Z).")
+        Toast.show_info(self, "Đã hủy tự dọn file do hoàn tác (Ctrl+Z).")
+
+    def _cancel_pending_batch_drop_cleanups(self, *, user_cancelled: bool = False) -> None:
+        jobs = getattr(self, "_pending_batch_cleanup_jobs", None) or []
+        had_jobs = bool(jobs)
+        self._pending_batch_cleanup_jobs = []
+        timer = getattr(self, "_batch_cleanup_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._refresh_batch_cleanup_banner()
+        if user_cancelled and had_jobs:
+            if hasattr(self, "append_log"):
+                self.append_log("[Batch Drop Cleanup] Người dùng đã hủy lịch dọn file.")
+            Toast.show_info(self, "Đã hủy tự dọn file SRT & Audio.")
+
+    def _import_batch_translation_from_paths(
+        self,
+        file_paths: list[str],
+        *,
+        create_missing_timings: bool = False,
+        drop_mode: str | None = None,
+        text_only_start_idx: int = 0,
+        prune_missing_in_range: bool | None = None,
+        from_drop: bool = False,
+    ) -> int:
+        has_project_or_video = bool(
+            getattr(getattr(self, "project_service", None), "current_project", None)
+            or getattr(getattr(self, "queue_mgr", None), "active_vid", None)
+        )
+        if not getattr(self, "sub_editor", None) or (
+            not self.sub_editor.all_segments
+            and not (create_missing_timings and has_project_or_video)
+        ):
+            Toast.show_error(self, "Chưa có dự án phụ đề để nạp bản dịch.")
+            return 0
+        if callable(getattr(self, "_is_any_ai_process_running", None)) and self._is_any_ai_process_running():
+            Toast.show_warning(
+                self,
+                "Không thể nạp file SRT khi tiến trình AI đang chạy. Vui lòng đợi hoặc hủy trước.",
+            )
+            return 0
+
+        from core.subtitle.subtitle_parser import parse_srt_content
+        from core.runtime.translation_detector import (
+            VIETNAMESE_DIACRITICS_REGEX,
+            is_vietnamese_translated,
+        )
+        from ui.SubEditor import ms_to_time_str
+
+        parsed_segments: list[dict] = []
+        for file_path in file_paths:
+            try:
+                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                    parsed_segments.extend(parse_srt_content(f.read()))
+            except Exception as e:
+                Toast.show_error(
+                    self, f"Lỗi đọc file SRT ({os.path.basename(file_path)}): {e}"
+                )
+                return 0
         if not parsed_segments:
             Toast.show_error(self, "File SRT không chứa nội dung phụ đề hợp lệ.")
-            return
-        # Khớp thông minh theo Mốc thời gian (sai số dung sai <= 500ms)
-        all_segs = self.sub_editor.all_segments
-        updated_count = 0
-        max_updated_idx = -1
-        for trans_item in parsed_segments:
-            t_start = trans_item["start"]
-            t_end = trans_item["end"]
-            new_text = trans_item.get("text", "").strip()
-            if not new_text or new_text == "[ Chưa có nội dung ]":
+            return 0
+
+        def _strip_warning_annotation(raw_text: str) -> str:
+            lines = [
+                ln for ln in str(raw_text or "").splitlines()
+                if not ln.strip().startswith("[WARNING")
+            ]
+            return "\n".join(lines).strip()
+
+        def _parse_bound(raw_val, fallback_ms) -> int:
+            if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                return int(raw_val)
+            if isinstance(raw_val, str):
+                txt = raw_val.strip()
+                if txt:
+                    if txt.isdigit():
+                        return int(txt)
+                    try:
+                        return int(self.sub_editor.time_str_to_ms(txt))
+                    except Exception:
+                        pass
+            if isinstance(fallback_ms, (int, float)) and not isinstance(fallback_ms, bool):
+                return int(fallback_ms)
+            return 0
+
+        def _seg_bounds_ms(seg: dict) -> tuple[int, int]:
+            return (
+                _parse_bound(seg.get("start"), seg.get("start_ms")),
+                _parse_bound(seg.get("end"), seg.get("end_ms")),
+            )
+
+        def _fmt_hms(ms: int) -> str:
+            sec = max(0, int(ms) // 1000)
+            return f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}"
+
+        for item in parsed_segments:
+            item["text"] = _strip_warning_annotation(item.get("text", ""))
+
+        imported_has_vietnamese = any(
+            VIETNAMESE_DIACRITICS_REGEX.search(str(item.get("text", "")))
+            for item in parsed_segments
+        )
+
+        def _apply_imported_text_to_segment(seg: dict, new_text: str) -> None:
+            prev_text = str(seg.get("text") or "").strip()
+            existing_orig = str(seg.get("original_text") or "").strip()
+            if (
+                (not existing_orig or existing_orig == "[Unknown Source]")
+                and prev_text
+                and prev_text != "[ Chưa có nội dung ]"
+                and prev_text.lower() != new_text.lower()
+                and not is_vietnamese_translated(prev_text)
+            ):
+                seg["original_text"] = prev_text
+            elif (
+                imported_has_vietnamese
+                and existing_orig
+                and existing_orig.lower() == new_text.lower()
+                and is_vietnamese_translated(new_text)
+            ):
+                seg["original_text"] = ""
+            seg["text"] = new_text
+
+        def _commit_with_undo(before_snapshot: list[dict], after_snapshot: list[dict]) -> None:
+            if getattr(self, "undo_manager", None) is not None:
+                from core.audio_review.apply_diff_command import ApplyAudioReviewDiffCommand
+
+                self.undo_manager.push(
+                    ApplyAudioReviewDiffCommand(
+                        before_snapshot, after_snapshot, self.sub_editor.all_segments
+                    )
+                )
+            else:
+                self.sub_editor.all_segments.clear()
+                self.sub_editor.all_segments.extend(after_snapshot)
+
+        page_export = getattr(self, "page_export", None)
+        chk_timing = getattr(page_export, "chk_batch_import_apply_timing", None)
+        apply_timing = bool(chk_timing and chk_timing.isChecked())
+
+        live_segs = self.sub_editor.all_segments
+        before_segments = copy.deepcopy(live_segs)
+        orig_bounds = [_seg_bounds_ms(seg) for seg in live_segs]
+
+        valid_cues: list[int] = []
+        for cue_pos, item in enumerate(parsed_segments):
+            t_start = int(item["start"])
+            t_end = int(item["end"])
+            new_text = str(item.get("text") or "").strip()
+            has_text = bool(new_text and new_text != "[ Chưa có nội dung ]")
+            if has_text or (0 <= t_start < t_end):
+                valid_cues.append(cue_pos)
+
+        matches: dict[int, int] = {}
+        used_indices: set[int] = set()
+
+        # Pass 1A: Khớp 1-1 theo độ chồng phủ thời gian (IoU >= 0.35 hoặc phủ >= 0.45 đoạn ngắn hơn)
+        overlap_candidates: list[tuple[float, float, int, int, int]] = []
+        for cue_pos in valid_cues:
+            t_start = int(parsed_segments[cue_pos]["start"])
+            t_end = int(parsed_segments[cue_pos]["end"])
+            if not (0 <= t_start < t_end):
                 continue
-            # Tìm câu khớp tốt nhất trong all_segments
-            best_idx = -1
-            best_diff = float("inf")
-            for idx, orig_seg in enumerate(all_segs):
-                o_start = self.sub_editor.time_str_to_ms(orig_seg["start"])
+            t_dur = t_end - t_start
+            for idx, (o_start, o_end) in enumerate(orig_bounds):
+                if o_end <= o_start:
+                    continue
+                inter = min(t_end, o_end) - max(t_start, o_start)
+                if inter <= 0:
+                    continue
+                union = max(t_end, o_end) - min(t_start, o_start)
+                iou = inter / float(union) if union > 0 else 0.0
+                cover = inter / float(min(t_dur, o_end - o_start))
+                if iou >= 0.35 or cover >= 0.45:
+                    overlap_candidates.append(
+                        (-iou, -cover, abs(o_start - t_start), cue_pos, idx)
+                    )
+
+        overlap_candidates.sort()
+        for _neg_iou, _neg_cov, _start_diff, cue_pos, idx in overlap_candidates:
+            if cue_pos in matches or idx in used_indices:
+                continue
+            matches[cue_pos] = idx
+            used_indices.add(idx)
+
+        # Pass 1B: Dự phòng khớp theo mốc Start trong dung sai <= 500ms cho các câu chưa chồng phủ
+        prox_candidates: list[tuple[int, int, int]] = []
+        for cue_pos in valid_cues:
+            if cue_pos in matches:
+                continue
+            t_start = int(parsed_segments[cue_pos]["start"])
+            for idx, (o_start, _o_end) in enumerate(orig_bounds):
+                if idx in used_indices:
+                    continue
                 diff = abs(o_start - t_start)
-                if diff <= 500 and diff < best_diff:
-                    best_diff = diff
-                    best_idx = idx
-            if best_idx >= 0:
-                # Ghi đè text, giữ nguyên 100% Timing, ID và Style Preset (Overwrite Guard bảo vệ câu gốc)
-                if not all_segs[best_idx].get("original_text"):
-                    all_segs[best_idx]["original_text"] = all_segs[best_idx].get("text", "")
-                all_segs[best_idx]["text"] = new_text
+                if diff <= 500:
+                    prox_candidates.append((diff, cue_pos, idx))
+
+        prox_candidates.sort()
+        for _diff, cue_pos, idx in prox_candidates:
+            if cue_pos in matches or idx in used_indices:
+                continue
+            matches[cue_pos] = idx
+            used_indices.add(idx)
+
+        # Quét các câu cũ chưa ghép nhưng GIAO với vùng bao phủ SRT (hoặc nằm sát biên <= 5s theo tên file đợt)
+        timed_cues = [
+            (int(item["start"]), int(item["end"]))
+            for item in parsed_segments
+            if 0 <= int(item["start"]) < int(item["end"])
+        ]
+        missing_set: set[int] = set()
+        range_start_ms = 0
+        range_end_ms = 0
+        if timed_cues and live_segs:
+            range_start_ms = min(s for s, _ in timed_cues)
+            range_end_ms = max(e for _, e in timed_cues)
+            for idx, (o_start, o_end) in enumerate(orig_bounds):
+                if idx in used_indices:
+                    continue
+                if o_end > range_start_ms and o_start < range_end_ms:
+                    missing_set.add(idx)
+
+            filename_edge_margin_ms = 5000
+            for fp in file_paths:
+                base_name = os.path.basename(fp)
+                if base_name.lower().startswith(("warning_", "warnings_")):
+                    continue
+                m_legacy = re.search(
+                    r"(?<!\d)(\d{1,5})-(\d{1,5})_(\d{1,5})segs(?:[._-]|$)",
+                    base_name,
+                    re.IGNORECASE,
+                )
+                if m_legacy:
+                    start_stt, end_stt, declared_cnt = (int(g) for g in m_legacy.groups())
+                    if start_stt < 1 or end_stt < start_stt or (end_stt - start_stt + 1) != declared_cnt:
+                        continue
+                else:
+                    m_short = re.match(
+                        r"^(\d{1,5})-(\d{1,5})(?:[_-]\d+)?\.srt$",
+                        base_name,
+                        re.IGNORECASE,
+                    )
+                    if not m_short:
+                        continue
+                    start_stt, end_stt = (int(g) for g in m_short.groups())
+                    if start_stt < 1 or end_stt < start_stt:
+                        continue
+                slice_indices = list(range(start_stt - 1, min(end_stt, len(live_segs))))
+                if not slice_indices or not any(i in used_indices for i in slice_indices):
+                    continue
+                for idx in slice_indices:
+                    if idx in used_indices:
+                        continue
+                    o_start, o_end = orig_bounds[idx]
+                    # Chỉ gom câu rìa nếu thực sự nằm gần vùng thời gian SRT, tránh xóa lấn đợt sau
+                    if (
+                        o_end >= range_start_ms - filename_edge_margin_ms
+                        and o_start <= range_end_ms + filename_edge_margin_ms
+                    ):
+                        missing_set.add(idx)
+
+        missing_indices_in_range = sorted(missing_set)
+        missing_labels = [
+            f"#{str(live_segs[idx].get('stt') or (idx + 1)).strip()} ({_fmt_hms(orig_bounds[idx][0])})"
+            for idx in missing_indices_in_range
+        ]
+
+        resolved_mode = drop_mode or "merge"
+        resolved_text_start = max(0, int(text_only_start_idx or 0))
+        resolved_prune_missing = bool(prune_missing_in_range)
+        resolved_apply_timing = apply_timing
+
+        if create_missing_timings and live_segs and drop_mode is None:
+            unmatched_count = sum(1 for i in valid_cues if i not in matches)
+            missing_count = len(missing_indices_in_range)
+            if unmatched_count > 0 or missing_count > 0:
+                choose_kwargs = dict(
+                    total_cues=len(valid_cues),
+                    matched_count=len(matches),
+                    unmatched_count=unmatched_count,
+                    existing_count=len(live_segs),
+                    missing_in_range_count=missing_count,
+                    missing_labels=missing_labels,
+                    range_start_ms=range_start_ms,
+                    range_end_ms=range_end_ms,
+                    apply_timing=apply_timing,
+                )
+                if from_drop:
+                    choose_kwargs["auto_cleanup"] = self._is_batch_drop_auto_cleanup_enabled()
+                    choose_kwargs["cleanup_delay_sec"] = self._get_batch_drop_cleanup_delay_sec()
+                    choose_kwargs["cleanup_file_count"] = self._preview_batch_drop_cleanup_count(
+                        file_paths
+                    )
+                choice = self._choose_srt_drop_mode(**choose_kwargs)
+                if choice is None:
+                    return 0
+                if len(choice) == 4:
+                    resolved_mode, resolved_text_start, dialog_prune, dlg_apply_timing = choice
+                    resolved_apply_timing = bool(dlg_apply_timing)
+                elif len(choice) == 3:
+                    resolved_mode, resolved_text_start, dialog_prune = choice
+                else:
+                    resolved_mode, resolved_text_start = choice
+                    dialog_prune = False
+                if prune_missing_in_range is None:
+                    resolved_prune_missing = bool(dialog_prune)
+
+                # Đồng bộ ngược trạng thái checkbox Cập nhật Timing về Export Center
+                if chk_timing is not None and bool(chk_timing.isChecked()) != resolved_apply_timing:
+                    chk_timing.blockSignals(True)
+                    chk_timing.setChecked(resolved_apply_timing)
+                    chk_timing.blockSignals(False)
+
+        # --- CHẾ ĐỘ 1: THAY THẾ TOÀN BỘ ---
+        if create_missing_timings and resolved_mode == "replace":
+            new_list: list[dict] = []
+            for trans_item in parsed_segments:
+                t_start = int(trans_item["start"])
+                t_end = int(trans_item["end"])
+                if not (0 <= t_start < t_end):
+                    continue
+                new_text = trans_item.get("text", "").strip()
+                has_text = bool(new_text and new_text != "[ Chưa có nội dung ]")
+                new_list.append(
+                    {
+                        "id": uuid.uuid4().hex,
+                        "stt": str(len(new_list) + 1),
+                        "start": ms_to_time_str(t_start),
+                        "end": ms_to_time_str(t_end),
+                        "start_ms": t_start,
+                        "end_ms": t_end,
+                        "text": new_text if has_text else "[ Chưa có nội dung ]",
+                        "original_text": "",
+                        "status": "draft",
+                        "metadata": {"type": "normal"},
+                    }
+                )
+            if not new_list:
+                Toast.show_warning(self, "File SRT không có mốc thời gian hợp lệ để thay thế.")
+                return 0
+            new_list.sort(key=lambda s: (s["start_ms"], s["end_ms"]))
+            for idx, seg in enumerate(new_list):
+                seg["stt"] = str(idx + 1)
+            _commit_with_undo(before_segments, new_list)
+            self.sub_editor.render_page()
+            self.sub_editor.live_edit_applied.emit(self.sub_editor.all_segments)
+            if hasattr(self, "video_player") and hasattr(self.video_player, "refresh_current_subtitle"):
+                self.video_player.refresh_current_subtitle()
+            if getattr(self, "project_service", None):
+                self.project_service.mark_dirty()
+            self._last_generated_segment_ids = []
+            next_suggested_start = self._resolve_post_import_batch_start(
+                self.sub_editor.all_segments,
+                after_idx_0_based=len(self.sub_editor.all_segments) - 1,
+                touched_indices_0_based=list(range(len(self.sub_editor.all_segments))),
+                imported_has_vietnamese=imported_has_vietnamese,
+                is_full_replace=True,
+            )
+            self._sync_translation_batch_ui(suggested_start=next_suggested_start)
+            Toast.show_success(
+                self,
+                f"Đã thay thế toàn bộ phụ đề bằng {len(new_list)} câu từ file SRT (Ctrl+Z để hoàn tác)!",
+            )
+            return len(new_list)
+
+        # --- CHẾ ĐỘ 2: CHỈ NẠP LỜI THEO THỨ TỰ STT ---
+        if create_missing_timings and resolved_mode == "text_only":
+            working_segs = copy.deepcopy(before_segments)
+            replaced = 0
+            max_idx = -1
+            touched_indices: list[int] = []
+            for offset, trans_item in enumerate(parsed_segments):
+                target_idx = resolved_text_start + offset
+                if target_idx >= len(working_segs):
+                    break
+                new_text = trans_item.get("text", "").strip()
+                if not new_text or new_text == "[ Chưa có nội dung ]":
+                    continue
+                _apply_imported_text_to_segment(working_segs[target_idx], new_text)
+                replaced += 1
+                max_idx = target_idx
+                touched_indices.append(target_idx)
+            if replaced == 0:
+                Toast.show_warning(self, "Không có câu lời hợp lệ nào để nạp.")
+                return 0
+            _commit_with_undo(before_segments, working_segs)
+            self.sub_editor.render_page()
+            self.sub_editor.live_edit_applied.emit(self.sub_editor.all_segments)
+            if hasattr(self, "video_player") and hasattr(self.video_player, "refresh_current_subtitle"):
+                self.video_player.refresh_current_subtitle()
+            if getattr(self, "project_service", None):
+                self.project_service.mark_dirty()
+            self._last_generated_segment_ids = []
+            next_suggested_start = self._resolve_post_import_batch_start(
+                self.sub_editor.all_segments,
+                after_idx_0_based=max_idx,
+                touched_indices_0_based=touched_indices,
+                imported_has_vietnamese=imported_has_vietnamese,
+            )
+            self._sync_translation_batch_ui(suggested_start=next_suggested_start)
+            Toast.show_success(
+                self,
+                f"Đã nạp lời cho {replaced} câu (từ câu #{resolved_text_start + 1}, giữ nguyên timing cũ · Ctrl+Z để hoàn tác)!",
+            )
+            return replaced
+
+        # --- CHẾ ĐỘ 3: GỘP THÔNG MINH ---
+        working_segs = copy.deepcopy(before_segments)
+        updated_count = 0
+        created_count = 0
+        deleted_count = 0
+        timing_updated_count = 0
+        touched_seg_ids: set[str] = set()
+        max_updated_idx = -1
+
+        for cue_pos in sorted(matches):
+            best_idx = matches[cue_pos]
+            trans_item = parsed_segments[cue_pos]
+            t_start = int(trans_item["start"])
+            t_end = int(trans_item["end"])
+            new_text = trans_item.get("text", "").strip()
+            has_text = bool(new_text and new_text != "[ Chưa có nội dung ]")
+            seg_changed = False
+
+            if has_text:
+                _apply_imported_text_to_segment(working_segs[best_idx], new_text)
+                seg_changed = True
+
+            if resolved_apply_timing and 0 <= t_start < t_end:
+                working_segs[best_idx]["start"] = ms_to_time_str(t_start)
+                working_segs[best_idx]["end"] = ms_to_time_str(t_end)
+                working_segs[best_idx]["start_ms"] = t_start
+                working_segs[best_idx]["end_ms"] = t_end
+                timing_updated_count += 1
+                seg_changed = True
+
+            if seg_changed:
                 updated_count += 1
+                if not working_segs[best_idx].get("id"):
+                    working_segs[best_idx]["id"] = uuid.uuid4().hex
+                touched_seg_ids.add(str(working_segs[best_idx]["id"]))
                 if best_idx > max_updated_idx:
                     max_updated_idx = best_idx
-        if updated_count == 0:
-            Toast.show_warning(self, "Không tìm thấy câu nào có mốc thời gian khớp với dự án hiện tại.")
-            return
-        # Cập nhật giao diện & lưu trạng thái
+
+        if create_missing_timings and resolved_prune_missing and missing_indices_in_range:
+            for idx in sorted(missing_indices_in_range, reverse=True):
+                if 0 <= idx < len(working_segs):
+                    working_segs.pop(idx)
+                    deleted_count += 1
+
+        if create_missing_timings:
+            for cue_pos, trans_item in enumerate(parsed_segments):
+                if cue_pos in matches:
+                    continue
+                t_start = int(trans_item["start"])
+                t_end = int(trans_item["end"])
+                if not (0 <= t_start < t_end):
+                    continue
+                new_text = trans_item.get("text", "").strip()
+                has_text = bool(new_text and new_text != "[ Chưa có nội dung ]")
+                if not has_text and not resolved_apply_timing:
+                    continue
+                seg_id = uuid.uuid4().hex
+                working_segs.append(
+                    {
+                        "id": seg_id,
+                        "stt": str(len(working_segs) + 1),
+                        "start": ms_to_time_str(t_start),
+                        "end": ms_to_time_str(t_end),
+                        "start_ms": t_start,
+                        "end_ms": t_end,
+                        "text": new_text if has_text else "[ Chưa có nội dung ]",
+                        "original_text": "",
+                        "status": "draft",
+                        "metadata": {"type": "normal"},
+                    }
+                )
+                touched_seg_ids.add(seg_id)
+                created_count += 1
+
+        if created_count > 0 or deleted_count > 0 or timing_updated_count > 0:
+            working_segs.sort(key=_seg_bounds_ms)
+            max_updated_idx = -1
+            for idx, seg in enumerate(working_segs):
+                seg["stt"] = str(idx + 1)
+                if str(seg.get("id", "")) in touched_seg_ids and idx > max_updated_idx:
+                    max_updated_idx = idx
+            if max_updated_idx < 0 and working_segs:
+                max_updated_idx = len(working_segs) - 1
+
+        total_applied = updated_count + created_count + deleted_count
+        if total_applied == 0:
+            Toast.show_warning(
+                self, "Không tìm thấy câu nào có mốc thời gian khớp với dự án hiện tại."
+            )
+            return 0
+
+        _commit_with_undo(before_segments, working_segs)
         self.sub_editor.render_page()
-        self.sub_editor.live_edit_applied.emit(all_segs)
+        self.sub_editor.live_edit_applied.emit(self.sub_editor.all_segments)
+        if hasattr(self, "video_player") and hasattr(self.video_player, "refresh_current_subtitle"):
+            self.video_player.refresh_current_subtitle()
         if getattr(self, "project_service", None):
             self.project_service.mark_dirty()
-        # Tự động trượt con trỏ sang câu tiếp theo
+
         self._last_generated_segment_ids = []
-        next_suggested_start = max_updated_idx + 2
-        self._sync_translation_batch_ui(suggested_start=next_suggested_start)
-        Toast.show_success(
-            self,
-            f"Đã nạp bản dịch cho {updated_count} câu thành công! Đợt tiếp theo sẵn sàng từ câu #{next_suggested_start}."
+        touched_indices_0_based = [
+            idx for idx, seg in enumerate(self.sub_editor.all_segments)
+            if str(seg.get("id", "")) in touched_seg_ids
+        ]
+        next_suggested_start = self._resolve_post_import_batch_start(
+            self.sub_editor.all_segments,
+            after_idx_0_based=max_updated_idx,
+            touched_indices_0_based=touched_indices_0_based,
+            imported_has_vietnamese=imported_has_vietnamese,
         )
+        self._sync_translation_batch_ui(suggested_start=next_suggested_start)
+
+        delete_suffix = (
+            f" và xóa {deleted_count} câu thừa ({', '.join(missing_labels)})"
+            if deleted_count > 0
+            else ""
+        )
+        next_suffix = (
+            f"Đã hoàn thành dịch toàn bộ {len(self.sub_editor.all_segments)}/{len(self.sub_editor.all_segments)} câu!"
+            if next_suggested_start is None
+            else f"Đợt tiếp theo sẵn sàng từ câu #{next_suggested_start}."
+        )
+        if created_count > 0 and updated_count > 0:
+            toast_msg = (
+                f"Đã nạp {updated_count} câu, tạo mới {created_count} timing{delete_suffix}! "
+                f"{next_suffix}"
+            )
+        elif created_count > 0:
+            toast_msg = (
+                f"Đã tạo timing, nạp {created_count} câu mới{delete_suffix}! "
+                f"{next_suffix}"
+            )
+        elif timing_updated_count > 0:
+            toast_msg = (
+                f"Đã nạp bản dịch + cập nhật Timing cho {updated_count} câu{delete_suffix}! "
+                f"{next_suffix}"
+            )
+        else:
+            toast_msg = (
+                f"Đã nạp bản dịch cho {updated_count} câu{delete_suffix}! "
+                f"{next_suffix}"
+            )
+        Toast.show_success(self, toast_msg)
+        return total_applied
+
+    def _resolve_post_import_batch_start(
+        self,
+        segs: list[dict],
+        *,
+        after_idx_0_based: int,
+        touched_indices_0_based: list[int] | set[int],
+        imported_has_vietnamese: bool,
+        is_full_replace: bool = False,
+    ) -> int | None:
+        """Tính câu bắt đầu 1-based tiếp theo sau khi nạp SRT ngoài (None nếu đã dịch 100%)."""
+        if not segs:
+            return 1
+        from core.runtime.translation_detector import is_vietnamese_translated
+
+        untr_1based = [i for i, s in enumerate(segs, 1) if not is_vietnamese_translated(s)]
+        if not untr_1based:
+            return None
+
+        if is_full_replace or not imported_has_vietnamese or len(touched_indices_0_based) >= len(segs):
+            touched_untr = sorted(
+                idx + 1
+                for idx in touched_indices_0_based
+                if 0 <= idx < len(segs) and not is_vietnamese_translated(segs[idx])
+            )
+            return touched_untr[0] if touched_untr else untr_1based[0]
+
+        search_from_1based = max(1, after_idx_0_based + 2)
+        for idx_1 in untr_1based:
+            if idx_1 >= search_from_1based:
+                return idx_1
+        return untr_1based[0]
 
     def _record_latest_generated_indices(self, indices: list[int]):
         """Ghi nhận ID các câu vừa được gen/timing mới nhất để ô Bắt đầu luôn trỏ đúng vào đợt mới."""
@@ -5958,8 +9989,17 @@ class MainWindow(QMainWindow):
                     if sid and sid in tracked_set and not is_vietnamese_translated(seg):
                         surviving_untranslated.append((idx_1, sid))
                 if surviving_untranslated:
-                    tracked_start = surviving_untranslated[0][0]
-                    self._last_generated_segment_ids = [sid for _, sid in surviving_untranslated]
+                    first_tracked_1 = surviving_untranslated[0][0]
+                    tracked_start = first_tracked_1
+                    # Không bỏ sót các câu chưa dịch nằm liền kề ngay trước đợt gen mới nhất
+                    while tracked_start > 1 and not is_vietnamese_translated(segs[tracked_start - 2]):
+                        tracked_start -= 1
+                    prefix_ids = [
+                        str(segs[i].get("id") or "")
+                        for i in range(tracked_start - 1, first_tracked_1 - 1)
+                        if segs[i].get("id")
+                    ]
+                    self._last_generated_segment_ids = prefix_ids + [sid for _, sid in surviving_untranslated]
                 else:
                     # Toàn bộ câu trong đợt mới đã bị xóa hoặc đã dịch xong -> xóa dấu vết cũ
                     self._last_generated_segment_ids = []
@@ -6018,7 +10058,9 @@ class MainWindow(QMainWindow):
         return session
 
     def _prepare_recovery_session_switch(self):
-        """Flush canonical state before replacing the current project context."""
+        """Flush canonical and Review session states before replacing the current project context."""
+        if hasattr(self, "_flush_review_session_before_transition"):
+            self._flush_review_session_before_transition(reason="project_switch")
         if not self._flush_canonical_save_before_project_switch():
             return False
         coordinator = getattr(self, "autosave_coordinator", None)
@@ -6132,6 +10174,8 @@ class MainWindow(QMainWindow):
             self._refresh_transcription_context_views()
             self._last_generated_segment_ids = []
             self._sync_translation_batch_ui()
+            if hasattr(self, "_load_or_reset_review_state_for_project"):
+                self._load_or_reset_review_state_for_project()
             from core.runtime.recent_projects import add_recent_project
             add_recent_project(project_data["bundle_path"], project_data["name"], result.local_path)
             self._refresh_recent_projects_menu()
@@ -6217,31 +10261,60 @@ class MainWindow(QMainWindow):
         try:
             # 1. Chụp lại trạng thái giao diện
             if hasattr(self, "inspector_panel"):
+                import copy
+
                 project.state.subtitle_style = self.inspector_panel.get_current_style()
+                project.state.style_presets = copy.deepcopy(getattr(self.inspector_panel, "custom_presets", {}))
+            if hasattr(self, "sub_editor") and getattr(self.sub_editor, "all_segments", None) is not None:
+                project.state.segment_styles = {
+                    str(s.get("stt", i + 1)): s.get("style_preset", "normal")
+                    for i, s in enumerate(self.sub_editor.all_segments)
+                    if s.get("style_preset") and s.get("style_preset") != "normal"
+                }
             self.workspace_service.capture_workspace()
 
             # 2. ÉP GHI DỮ LIỆU TIMELINE XUỐNG ĐÚNG FILE ĐANG MỞ (PERSISTENCE)
             if hasattr(self, 'sub_editor') and getattr(self.sub_editor, 'all_segments', None) is not None:
                 project = self.project_service.current_project
                 
-                # Tìm ID của file Artifact đang được dùng
-                art_id = (
-                    project.state.active_artifact_id
-                    or project.state.subtitle_artifact_id
-                    or (
+                # Tìm ID của file Artifact phụ đề hợp lệ đang được dùng (tránh ghi đè lên HARDSUB .mp4 / EXPORT)
+                from core.project.artifact_types import ArtifactType
+                from core.project.workspace_service import WorkspaceService
+
+                artifact_store = getattr(self.project_service, "artifact_store", None)
+                candidate_ids = [
+                    project.state.active_artifact_id,
+                    project.state.subtitle_artifact_id,
+                    (
                         getattr(project.state.timing, "timing_artifact_id", None)
                         if hasattr(project.state, "timing")
                         else None
-                    )
-                )
+                    ),
+                ]
+                art_id = None
+                for cid in candidate_ids:
+                    if not cid or artifact_store is None:
+                        continue
+                    cand_art = artifact_store.get(cid)
+                    if WorkspaceService._is_editable_subtitle_artifact(cand_art):
+                        art_id = cid
+                        break
+                if not art_id and artifact_store is not None and hasattr(artifact_store, "get_all"):
+                    editable_arts = [
+                        a for a in (artifact_store.get_all() or [])
+                        if getattr(a, "artifact_type", None) in (ArtifactType.SUBTITLE, ArtifactType.DRAFT, ArtifactType.TIMING)
+                        and getattr(a, "source_project_id", project.project_id) == project.project_id
+                        and WorkspaceService._is_editable_subtitle_artifact(a)
+                    ]
+                    if editable_arts:
+                        editable_arts.sort(key=lambda a: str(getattr(a, "updated_at", "") or ""), reverse=True)
+                        art_id = editable_arts[0].artifact_id
 
                 if not art_id:
                     editor_path = getattr(self.sub_editor, "srt_path", None)
                     if not editor_path:
                         _, editor_path = self.queue_mgr.get_active_data()
                     if editor_path and os.path.exists(editor_path):
-                        from core.project.artifact_types import ArtifactType
-
                         artifact_type = (
                             ArtifactType.DRAFT
                             if editor_path.lower().endswith(".ai-subtitle-draft")
@@ -6267,6 +10340,12 @@ class MainWindow(QMainWindow):
                         if key in seg:
                             seg[f"{key}_ms"] = self.sub_editor.time_str_to_ms(seg[key])
 
+                # Giữ snapshot của nguồn phụ đề đang active đồng bộ với Editor khi lưu
+                source_segments = getattr(project.state, "subtitle_source_segments", None)
+                active_source_id = getattr(project.state, "active_subtitle_source_id", None)
+                if isinstance(source_segments, dict) and active_source_id and active_source_id in source_segments:
+                    source_segments[active_source_id] = copy.deepcopy(canonical_segments)
+
                 if not art_id and canonical_segments:
                     artifact = self.subtitle_generation_service.artifact_service.create_artifact_with_data(
                         {"version": 1, "segments": canonical_segments}, mark_dirty=False
@@ -6278,6 +10357,14 @@ class MainWindow(QMainWindow):
                 if art_id:
                     artifact = self.project_service.artifact_store.get(art_id)
                     if artifact and artifact.path:
+                        if getattr(artifact, "artifact_type", None) == ArtifactType.HARDSUB:
+                            # Tự phục hồi artifact legacy bị gắn nhầm type HARDSUB khi path là file phụ đề/draft
+                            artifact.artifact_type = (
+                                ArtifactType.TIMING
+                                if artifact.path.lower().endswith(".srt")
+                                else ArtifactType.DRAFT
+                            )
+                        project.state.active_artifact_id = artifact.artifact_id
                         artifact_path = self._project_owned_artifact_path(artifact.path)
                         trace(
                             "artifact-destination",
@@ -6304,6 +10391,7 @@ class MainWindow(QMainWindow):
                                     
                                 exporter.export_srt(subs_for_export, artifact_path)
                                 artifact.path = artifact_path
+                                artifact.updated_at = datetime.now(timezone.utc).isoformat()
                                 self.queue_mgr.set_srt_for_video(self.queue_mgr.active_vid, artifact_path)
                                 trace(
                                     "artifact-written",
@@ -6323,6 +10411,7 @@ class MainWindow(QMainWindow):
                                 data["segments"] = canonical_segments
                                 subtitle_store._save_atomic(artifact_path, data)
                                 artifact.path = artifact_path
+                                artifact.updated_at = datetime.now(timezone.utc).isoformat()
                         # Draft artifacts retain their existing save path.
                         else:
                             self.sub_editor.srt_path = artifact_path
@@ -6335,6 +10424,7 @@ class MainWindow(QMainWindow):
                                 artifact.path = draft_path
                                 self.queue_mgr.set_srt_for_video(self.queue_mgr.active_vid, draft_path)
                                 print(f"[DEBUG-SAVE] Đã cập nhật đường dẫn Artifact sang Draft mới: {draft_path}")
+                            artifact.updated_at = datetime.now(timezone.utc).isoformat()
                             trace(
                                 "artifact-written",
                                 path=artifact.path,
@@ -6347,6 +10437,13 @@ class MainWindow(QMainWindow):
             if result is False:
                 trace("project-save-failed", project_root=self.project_service.project_dir or "")
                 return False
+            review_sidecar_ok = True
+            if hasattr(self, "_flush_review_session_before_transition"):
+                review_sidecar_ok = self._flush_review_session_before_transition(reason=reason)
+            if not review_sidecar_ok:
+                trace("review-sidecar-save-failed", project_root=self.project_service.project_dir or "")
+                if reason == "manual":
+                    return False
             manifest_path = os.path.join(
                 self.project_service.project_dir or "",
                 "artifacts",
@@ -6401,7 +10498,7 @@ class MainWindow(QMainWindow):
             action.triggered.connect(lambda _=False, p=item["path"]: self._open_project_by_path(p))
         self.menu_recent.addSeparator()
         clear_action = self.menu_recent.addAction("Xóa lịch sử")
-        clear_action.setIcon(get_icon("trash", "#94A3B8", 16))
+        clear_action.setIcon(get_icon("trash", Theme.TEXT_SECONDARY, 16))
         def _on_clear():
             clear_recent_projects()
             self._refresh_recent_projects_menu()
@@ -6603,6 +10700,8 @@ class MainWindow(QMainWindow):
             self.generation_panel.check_resumable_state()
         if hasattr(self, "_refresh_transcription_context_views"):
             self._refresh_transcription_context_views()
+        if hasattr(self, "_load_or_reset_review_state_for_project"):
+            self._load_or_reset_review_state_for_project()
 
         try:
             from core.runtime.recent_projects import add_recent_project
@@ -6765,6 +10864,8 @@ class MainWindow(QMainWindow):
             self._refresh_transcription_context_views()
             self._last_generated_segment_ids = []
             self._sync_translation_batch_ui()
+            if hasattr(self, "_load_or_reset_review_state_for_project"):
+                self._load_or_reset_review_state_for_project()
 
             from core.runtime.recent_projects import add_recent_project
             cur = getattr(self.project_service, 'current_project', None)

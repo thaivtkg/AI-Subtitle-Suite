@@ -16,18 +16,44 @@ from core.asr.timing_run_request import TimingRunRequest
 from core.asr.TimingBatchWorker import TimingBatchWorker
 
 def test_model_manager_specialized_models_discovery_and_snapshot_resolution(tmp_path):
-    assert ModelManager.resolve_repo_id('kotoba-whisper-v2.0') == 'kotoba-tech/kotoba-whisper-v2.0-faster'
-    assert ModelManager.resolve_repo_id('kotoba-whisper-v2.2') == 'RoachLin/kotoba-whisper-v2.2-faster'
-    assert 'kotoba-whisper-v2.0' not in ModelManager.SUPPORTED_MODELS
-    snap = tmp_path / 'models--kotoba-tech--kotoba-whisper-v2.0-faster' / 'snapshots' / 'rev1'
+    assert list(ModelManager.SPECIALIZED_MODELS.keys()) == ['kotoba-whisper-v2.1']
+    assert ModelManager.resolve_repo_id('kotoba-whisper-v2.1') == 'enet45/faster-kotoba-whisper-v2.1'
+    assert 'kotoba-whisper-v2.1' not in ModelManager.SUPPORTED_MODELS
+    snap = tmp_path / 'models--enet45--faster-kotoba-whisper-v2.1' / 'snapshots' / 'rev1'
     snap.mkdir(parents=True)
     (snap / 'config.json').write_text('{}', encoding='utf-8')
     (snap / 'model.bin').write_bytes(b'bin')
     with patch('core.runtime.runtime_paths.RuntimePaths.get_models_dir', return_value=tmp_path):
-        assert ModelManager.is_installed('kotoba-whisper-v2.0') is True
-        assert ModelManager.is_installed('kotoba-whisper-v2.2') is False
-        assert ModelManager.get_model_path_for_inference('kotoba-whisper-v2.0') == str(snap)
-        assert ModelManager.get_model_path_for_inference('kotoba-whisper-v2.2') == 'RoachLin/kotoba-whisper-v2.2-faster'
+        assert ModelManager.is_installed('kotoba-whisper-v2.1') is True
+        assert ModelManager.get_model_path_for_inference('kotoba-whisper-v2.1') == str(snap)
+
+    # Empty dir -> not installed, resolves to HF repo id
+    empty_dir = tmp_path / 'empty_models'
+    empty_dir.mkdir()
+    with patch('core.runtime.runtime_paths.RuntimePaths.get_models_dir', return_value=empty_dir):
+        assert ModelManager.is_installed('kotoba-whisper-v2.1') is False
+        assert ModelManager.get_model_path_for_inference('kotoba-whisper-v2.1') == 'enet45/faster-kotoba-whisper-v2.1'
+
+
+def test_model_manager_gated_repo_requires_hf_token_and_forwards_token(tmp_path, monkeypatch):
+    monkeypatch.delenv('HF_TOKEN', raising=False)
+    monkeypatch.delenv('HUGGING_FACE_HUB_TOKEN', raising=False)
+    with patch('core.runtime.runtime_paths.RuntimePaths.get_models_dir', return_value=tmp_path), \
+         patch('huggingface_hub.get_token', return_value=None):
+        with pytest.raises(RuntimeError, match='HF_TOKEN'):
+            ModelManager.download_model_sync('kotoba-whisper-v2.1')
+
+    monkeypatch.setenv('HF_TOKEN', 'hf_test_token_123')
+    captured = {}
+    def _fake_download(repo_or_size, **kwargs):
+        captured['repo'] = repo_or_size
+        captured['kwargs'] = kwargs
+    with patch('core.runtime.runtime_paths.RuntimePaths.get_models_dir', return_value=tmp_path), \
+         patch('faster_whisper.download_model', side_effect=_fake_download):
+        ModelManager.download_model_sync('kotoba-whisper-v2.1')
+    assert captured['repo'] == 'enet45/faster-kotoba-whisper-v2.1'
+    assert captured['kwargs']['use_auth_token'] == 'hf_test_token_123'
+    assert captured['kwargs']['cache_dir'] == str(tmp_path)
 
 
 def test_standard_model_offline_snapshot_resolution_and_incomplete_guard(tmp_path):
@@ -72,7 +98,7 @@ def test_faster_whisper_ffmpeg_filter_and_kotoba_options(tmp_path):
     mock_model.transcribe.return_value = ([], SimpleNamespace(language='ja'))
     service.model = mock_model
     service._extract_batch_audio = lambda _req, _batch: ('dummy.wav', None)
-    req = SubtitleGenerationRequest(request_id='req-kotoba', project_id='p1', source_fingerprint='fp', video_path='v.mp4', model_size='kotoba-whisper-v2.0', compute_type='int8', language=None, use_vad=True, min_silence_ms=500, word_timestamps=True, condition_on_previous_text=True, speech_filter=True, hotwords='黒崎, 御影', patience=1.5, hallucination_silence_threshold=2.5, vad_speech_pad_ms=300, min_speech_duration_ms=120)
+    req = SubtitleGenerationRequest(request_id='req-kotoba', project_id='p1', source_fingerprint='fp', video_path='v.mp4', model_size='kotoba-whisper-v2.1', compute_type='int8', language=None, use_vad=True, min_silence_ms=500, word_timestamps=True, condition_on_previous_text=True, speech_filter=True, hotwords='黒崎, 御影', patience=1.5, hallucination_silence_threshold=2.5, vad_speech_pad_ms=300, min_speech_duration_ms=120)
     batch = SubtitleGenerationBatch('b1', 0, 5000, 'RUNNING', 1, '', '')
     service.transcribe_batch(req, batch, lambda: False)
     kwargs = mock_model.transcribe.call_args.kwargs
@@ -127,17 +153,17 @@ def test_subtitle_generation_panel_specialized_model_box_and_rescan(qapp, tmp_pa
     mock_project.state.task_mode = 'asr'
     gen_service.project_service.current_project = mock_project
     gen_service.compile_prompt_context.return_value = SimpleNamespace(text='')
-    with patch('core.project.model_manager.ModelManager.is_installed', side_effect=lambda m: m in ('large-v3', 'kotoba-whisper-v2.0')):
+    with patch('core.project.model_manager.ModelManager.is_installed', side_effect=lambda m: m in ('large-v3', 'kotoba-whisper-v2.1')):
         panel = SubtitleGenerationPanel(gen_service)
         assert hasattr(panel, 'cmb_specialized_model')
         assert hasattr(panel, 'btn_download_specialized_model')
         assert hasattr(panel, 'btn_delete_specialized_model')
-        idx_v20 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.0')
-        assert idx_v20 > 0
-        panel.cmb_specialized_model.setCurrentIndex(idx_v20)
-        assert panel._get_effective_model_size() == 'kotoba-whisper-v2.0'
+        idx_v21 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.1')
+        assert idx_v21 > 0
+        panel.cmb_specialized_model.setCurrentIndex(idx_v21)
+        assert panel._get_effective_model_size() == 'kotoba-whisper-v2.1'
         req = panel._build_asr_request()
-        assert req.model_size == 'kotoba-whisper-v2.0'
+        assert req.model_size == 'kotoba-whisper-v2.1'
         assert req.language == 'ja'
         assert req.speech_filter is True
         assert req.patience == 1.5
@@ -152,7 +178,7 @@ def test_subtitle_generation_panel_specialized_model_box_and_rescan(qapp, tmp_pa
         win.subtitle_whisper_service = MagicMock(device='cuda')
         with patch('core.project.hardware_checker.HardwareChecker.get_vram_usage', return_value=(1.0, 4.0)):
             model_name, _ = win._resolve_rescan_model_and_compute(panel._timing_settings())
-            assert model_name == 'kotoba-whisper-v2.0'
+            assert model_name == 'kotoba-whisper-v2.1'
 
 def test_vad_params_hints_and_tooltips_adapt_to_selected_model(qapp, tmp_path):
     from ui.subtitle_generation_panel import SubtitleGenerationPanel
@@ -168,9 +194,9 @@ def test_vad_params_hints_and_tooltips_adapt_to_selected_model(qapp, tmp_path):
         _, _, pad_hint_lbl = panel._vad_row_widgets['speech_pad']
         assert 'Large' in pad_hint_lbl.text()
         assert 'large-v3' in panel.spin_vad_threshold.toolTip()
-        idx_k22 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.2')
-        assert idx_k22 > 0
-        panel.cmb_specialized_model.setCurrentIndex(idx_k22)
+        idx_k21 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.1')
+        assert idx_k21 > 0
+        panel.cmb_specialized_model.setCurrentIndex(idx_k21)
         assert panel.spin_min_silence.value() == 350
         assert abs(panel.spin_vad_threshold.value() - 0.25) < 0.001
         assert panel.spin_speech_pad.value() == 350
@@ -178,7 +204,7 @@ def test_vad_params_hints_and_tooltips_adapt_to_selected_model(qapp, tmp_path):
         _, _, min_sil_hint_lbl = panel._vad_row_widgets['min_silence']
         assert 'Kotoba' in min_sil_hint_lbl.text()
         assert 'わ/よ/ね' in pad_hint_lbl.text()
-        assert 'kotoba-whisper-v2.2' in panel.spin_max_speech.toolTip()
+        assert 'kotoba-whisper-v2.1' in panel.spin_max_speech.toolTip()
         assert panel.cmb_vad_preset.itemText(panel.cmb_vad_preset.findData('standard')) == 'Standard'
         panel.cmb_specialized_model.setCurrentIndex(0)
         idx_small = panel.cmb_model.findData('small')
@@ -192,12 +218,12 @@ def test_vad_params_hints_and_tooltips_adapt_to_selected_model(qapp, tmp_path):
         mock_project = MagicMock()
         mock_project.state.task_mode = 'asr'
         mock_project.state.dirty = True
-        mock_project.state.timing = TimingState(model_size='small', specialized_model='kotoba-whisper-v2.0', vad_preset='custom', min_silence_ms=250, vad_threshold=0.25, vad_speech_pad_ms=450, vad_max_speech_duration_s=8.5)
+        mock_project.state.timing = TimingState(model_size='small', specialized_model='kotoba-whisper-v2.1', vad_preset='custom', min_silence_ms=250, vad_threshold=0.25, vad_speech_pad_ms=450, vad_max_speech_duration_s=8.5)
         gen_service.project_service.current_project = mock_project
         panel.sync_timing_settings_from_project()
         assert panel.spin_min_silence.value() == 250
         assert panel.spin_speech_pad.value() == 450
-        assert 'kotoba-whisper-v2.0' in panel.spin_speech_pad.toolTip()
+        assert 'kotoba-whisper-v2.1' in panel.spin_speech_pad.toolTip()
 
 def test_model_configuration_combos_equal_width_and_no_symlink_guard(qapp):
     import os
@@ -221,9 +247,9 @@ def test_model_configuration_combos_equal_width_and_no_symlink_guard(qapp):
         assert panel.cmb_specialized_model.width() == w_model
         dl_right = panel.btn_download_model.mapTo(panel, panel.btn_download_model.rect().topRight()).x()
         assert dl_right <= panel.width()
-        idx_k20 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.0')
-        assert idx_k20 > 0
-        panel.cmb_specialized_model.setCurrentIndex(idx_k20)
+        idx_k21 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.1')
+        assert idx_k21 > 0
+        panel.cmb_specialized_model.setCurrentIndex(idx_k21)
         qapp.processEvents()
         assert not panel.cmb_model.isEnabled()
         assert not panel.btn_download_model.isEnabled()
@@ -349,9 +375,9 @@ def test_custom_vad_preset_persists_across_timing_run_reset_and_mode_switch(qapp
     gen_service.project_service.current_project = mock_project
     with patch('core.project.model_manager.ModelManager.is_installed', return_value=True):
         panel = SubtitleGenerationPanel(gen_service)
-        idx_k20 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.0')
-        assert idx_k20 > 0
-        panel.cmb_specialized_model.setCurrentIndex(idx_k20)
+        idx_k21 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.1')
+        assert idx_k21 > 0
+        panel.cmb_specialized_model.setCurrentIndex(idx_k21)
         panel.spin_min_silence.setValue(240)
         panel.spin_vad_threshold.setValue(0.22)
         panel.spin_speech_pad.setValue(280)
@@ -572,11 +598,11 @@ def test_anime_ja_shared_and_model_specific_vad_presets(qapp, tmp_path):
     assert abs(panel.spin_max_speech.value() - 6.0) < 0.001
     assert panel.chk_condition_on_previous_text.isChecked() is False
     panel.cmb_vad_preset.setCurrentIndex(panel.cmb_vad_preset.findData('anime_ja_large_v3'))
-    idx_k20 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.0')
-    assert idx_k20 > 0
-    panel.cmb_specialized_model.setCurrentIndex(idx_k20)
-    keys_k20 = _preset_keys()
-    assert keys_k20 == ['standard', 'cfg9', 'anime_ja_kotoba', 'live_action', 'custom']
+    idx_k21 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.1')
+    assert idx_k21 > 0
+    panel.cmb_specialized_model.setCurrentIndex(idx_k21)
+    keys_k21 = _preset_keys()
+    assert keys_k21 == ['standard', 'cfg9', 'anime_ja_kotoba', 'live_action', 'custom']
     assert panel.cmb_vad_preset.currentData() == 'standard'
     panel.cmb_vad_preset.setCurrentIndex(panel.cmb_vad_preset.findData('anime_ja_kotoba'))
     assert panel.spin_min_silence.value() == 350
@@ -585,14 +611,11 @@ def test_anime_ja_shared_and_model_specific_vad_presets(qapp, tmp_path):
     assert abs(panel.spin_max_speech.value() - 10.0) < 0.001
     assert panel.chk_word_timestamps.isChecked() is False
     assert panel.chk_condition_on_previous_text.isChecked() is False
-    req_k20 = panel._build_asr_request()
-    assert req_k20.min_silence_ms == 350
-    assert abs(req_k20.vad_threshold - 0.25) < 0.001
-    assert req_k20.vad_speech_pad_ms == 400
-    assert abs(req_k20.vad_max_speech_duration_s - 10.0) < 0.001
-    idx_k22 = panel.cmb_specialized_model.findData('kotoba-whisper-v2.2')
-    assert idx_k22 > 0
-    panel.cmb_specialized_model.setCurrentIndex(idx_k22)
+    req_k21 = panel._build_asr_request()
+    assert req_k21.min_silence_ms == 350
+    assert abs(req_k21.vad_threshold - 0.25) < 0.001
+    assert req_k21.vad_speech_pad_ms == 400
+    assert abs(req_k21.vad_max_speech_duration_s - 10.0) < 0.001
     assert 'anime_ja_kotoba' in _preset_keys()
     assert panel.cmb_vad_preset.currentData() == 'anime_ja_kotoba'
     panel.cmb_specialized_model.setCurrentIndex(0)
@@ -606,7 +629,7 @@ def test_anime_ja_shared_and_model_specific_vad_presets(qapp, tmp_path):
     panel.cmb_model.setCurrentIndex(panel.cmb_model.findData('large-v3-turbo'))
     assert _preset_keys() == ['standard', 'cfg9', 'live_action', 'custom']
     assert panel.cmb_vad_preset.currentData() == 'standard'
-    mock_project.state.timing = TimingState(model_size='kotoba-whisper-v2.0', specialized_model='kotoba-whisper-v2.0', vad_preset='anime_ja_kotoba', min_silence_ms=350, vad_threshold=0.25, vad_speech_pad_ms=400, vad_max_speech_duration_s=10.0)
+    mock_project.state.timing = TimingState(model_size='kotoba-whisper-v2.1', specialized_model='kotoba-whisper-v2.1', vad_preset='anime_ja_kotoba', min_silence_ms=350, vad_threshold=0.25, vad_speech_pad_ms=400, vad_max_speech_duration_s=10.0)
     panel.sync_timing_settings_from_project()
     assert panel.cmb_vad_preset.currentData() == 'anime_ja_kotoba'
     assert panel.spin_min_silence.value() == 350

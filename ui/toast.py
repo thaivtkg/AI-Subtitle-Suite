@@ -1,18 +1,22 @@
-from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve
-from PySide6.QtWidgets import QWidget, QLabel, QHBoxLayout, QVBoxLayout, QFrame
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, Qt, QTimer
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ui.theme import Theme
+from ui.widgets.icons import get_icon
 
 class Toast(QWidget):
     def __init__(self, parent, message, type="success", duration=3000):
+        owner = parent.window() if isinstance(parent, QWidget) else parent
         try:
-            super().__init__(parent)
+            super().__init__(owner)
         except RuntimeError:
             super().__init__()
             self._mock_parent = parent
-        
-        # Cấu hình cửa sổ nổi trong suốt
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
+        self._owner_window = owner if isinstance(owner, QWidget) else None
+        self._app_state_connected = False
+
+        # Chỉ nổi phía trên cửa sổ app hiện tại (không dùng WindowStaysOnTopHint để không đè lên app khác)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
 
@@ -29,25 +33,25 @@ class Toast(QWidget):
         content_layout.setSpacing(10)
 
         if type == "success":
-            icon_char = "✅"
+            icon_name = "check-circle"
             accent_color = Theme.SUCCESS
         elif type == "error":
-            icon_char = "❌"
+            icon_name = "x-circle"
             accent_color = Theme.DANGER
         elif type == "warning":
-            icon_char = "⚠️"
+            icon_name = "alert-triangle"
             accent_color = Theme.WARNING
         else:
-            icon_char = "ℹ️"
+            icon_name = "info"
             accent_color = Theme.CYAN
 
         # Ép CSS trực tiếp cho Container
         self.container.setStyleSheet(f"""
             QFrame#ToastCard {{
                 background-color: {Theme.SURFACE_ELEVATED};
-                border: 1px solid {Theme.BORDER};
+                border: 1px solid {Theme.BORDER_MUTED};
                 border-left: 4px solid {accent_color};
-                border-radius: 6px;
+                border-radius: 8px;
             }}
             QLabel {{
                 color: {Theme.TEXT_PRIMARY};
@@ -58,8 +62,9 @@ class Toast(QWidget):
             }}
         """)
 
-        lbl_icon = QLabel(icon_char)
-        lbl_icon.setStyleSheet(f"background: transparent; border: none; color: {accent_color}; font-size: 14px;")
+        lbl_icon = QLabel()
+        lbl_icon.setPixmap(get_icon(icon_name, accent_color, 16).pixmap(16, 16))
+        lbl_icon.setStyleSheet("background: transparent; border: none;")
         
         lbl_msg = QLabel(message)
         lbl_msg.setStyleSheet(f"background: transparent; border: none; color: {Theme.TEXT_PRIMARY}; font-size: 13px; font-weight: 500;")
@@ -89,18 +94,81 @@ class Toast(QWidget):
         self.anim_out.finished.connect(self.close)
         self.anim_out.finished.connect(self.deleteLater)
 
+        app = QApplication.instance()
+        if app is not None and hasattr(app, "applicationStateChanged"):
+            app.applicationStateChanged.connect(self._on_application_state_changed)
+            self._app_state_connected = True
+        if self._owner_window is not None:
+            self._owner_window.installEventFilter(self)
+
+    def _dismiss_immediately(self):
+        self.timer.stop()
+        self.anim_in.stop()
+        self.anim_out.stop()
+        self.hide()
+        self.close()
+        self.deleteLater()
+
+    def _on_application_state_changed(self, state):
+        if state != Qt.ApplicationActive:
+            self._dismiss_immediately()
+
+    def eventFilter(self, obj, event):
+        if obj is self._owner_window and event.type() in (QEvent.Hide, QEvent.WindowDeactivate):
+            app = QApplication.instance()
+            if event.type() == QEvent.Hide or (app is not None and app.applicationState() != Qt.ApplicationActive):
+                self._dismiss_immediately()
+        elif obj is self._owner_window and event.type() == QEvent.WindowStateChange:
+            if self._owner_window.isMinimized():
+                self._dismiss_immediately()
+        return super().eventFilter(obj, event)
+
+    def closeEvent(self, event):
+        if self._app_state_connected:
+            app = QApplication.instance()
+            if app is not None and hasattr(app, "applicationStateChanged"):
+                try:
+                    app.applicationStateChanged.disconnect(self._on_application_state_changed)
+                except (RuntimeError, TypeError):
+                    pass
+            self._app_state_connected = False
+        if self._owner_window is not None:
+            try:
+                self._owner_window.removeEventFilter(self)
+            except RuntimeError:
+                pass
+        super().closeEvent(event)
+
     def _display(self):
-        parent_widget = self.parent() or getattr(self, "_mock_parent", None)
+        parent_widget = self._owner_window or self.parent() or getattr(self, "_mock_parent", None)
+        app = QApplication.instance()
+        if isinstance(parent_widget, QWidget):
+            if parent_widget.isMinimized():
+                self._dismiss_immediately()
+                return
+            if (
+                parent_widget.isVisible()
+                and app is not None
+                and app.applicationState() != Qt.ApplicationActive
+            ):
+                self._dismiss_immediately()
+                return
         if parent_widget:
             try:
-                parent_rect = parent_widget.geometry()
+                if isinstance(parent_widget, QWidget):
+                    top_left = parent_widget.mapToGlobal(QPoint(0, 0))
+                    pw, ph = parent_widget.width(), parent_widget.height()
+                else:
+                    parent_rect = parent_widget.geometry()
+                    top_left = QPoint(parent_rect.x(), parent_rect.y())
+                    pw, ph = parent_rect.width(), parent_rect.height()
                 self.adjustSize() # Ép Qt tính toán kích thước thực trước khi lấy size
                 toast_size = self.size()
                 
                 # [FIX] Dời vị trí sang Góc Dưới - Bên Phải (Cách lề phải 24px)
-                x = parent_rect.x() + parent_rect.width() - toast_size.width() - 24
+                x = top_left.x() + pw - toast_size.width() - 24
                 # [FIX] Nâng lên 140px để nhảy vọt qua toàn bộ thanh Bottom Control Bar
-                y = parent_rect.y() + parent_rect.height() - toast_size.height() - 140
+                y = top_left.y() + ph - toast_size.height() - 140
                 
                 self.move(x, y)
             except Exception:

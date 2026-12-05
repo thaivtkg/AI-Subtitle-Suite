@@ -1,4 +1,5 @@
 from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -166,19 +167,16 @@ class _SettingsSection(QWidget):
             )
         else:
             gutter_width = 0
+        self._gutter_width = gutter_width
         for row in rows:
             row.set_indicator_gutter_width(gutter_width)
 
-        inputs = [
+        self._inputs = [
             row._control
             for row in rows
             if isinstance(row._control, (QComboBox, QSpinBox))
         ]
-        if inputs:
-            shared_width = max(control.sizeHint().width() for control in inputs)
-            for row in rows:
-                if row._control in inputs:
-                    row.set_shared_control_width(shared_width)
+        self._recompute_shared_control_width()
 
         self._layout = QGridLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -189,6 +187,57 @@ class _SettingsSection(QWidget):
         self._shared_meta_width = 0
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.set_compact(False)
+
+    @staticmethod
+    def _measure_control_natural_width(control) -> int:
+        control.ensurePolished()
+        base_w = control.sizeHint().width()
+        if isinstance(control, QComboBox):
+            view = control.view()
+            if view is not None:
+                view.setTextElideMode(Qt.TextElideMode.ElideNone)
+            bold_font = QFont(control.font())
+            bold_font.setBold(True)
+            fm = QFontMetrics(bold_font)
+            max_item_w = max(
+                (fm.horizontalAdvance(control.itemText(i)) for i in range(control.count())),
+                default=0,
+            )
+            needed = max(base_w, max_item_w + 54)
+            if view is not None:
+                view.setMinimumWidth(needed)
+            return needed
+        return base_w
+
+    def _recompute_shared_control_width(self):
+        if not getattr(self, "_inputs", None):
+            return
+        desired = max(self._measure_control_natural_width(c) for c in self._inputs)
+        effective = desired
+        body_w = self.body.width() if hasattr(self, "body") else 0
+        if body_w > 0:
+            max_avail = body_w - self._gutter_width - 182
+            effective = min(desired, max(140, max_avail))
+        for row in self._rows:
+            if row._control in self._inputs:
+                row.set_shared_control_width(effective)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._recompute_shared_control_width()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._recompute_shared_control_width()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.StyleChange,
+            QEvent.Type.FontChange,
+            QEvent.Type.Polish,
+        ):
+            self._recompute_shared_control_width()
 
     def set_compact(self, compact):
         if compact == self._compact:
@@ -247,7 +296,7 @@ class SettingsCenterPage(QWidget):
             }}
             QListWidget#SettingsNav::item {{
                 height: 42px;
-                color: #a0a0a0;
+                color: {Theme.TEXT_SECONDARY};
                 padding-left: 12px;
                 border: none;
                 outline: none;
@@ -256,14 +305,14 @@ class SettingsCenterPage(QWidget):
                 margin-bottom: 2px;
             }}
             QListWidget#SettingsNav::item:selected {{
-                color: #ffffff;
-                background: rgba(255, 255, 255, 0.08);
+                color: {Theme.TEXT_PRIMARY};
+                background: rgba(56, 189, 248, 0.14);
                 border: none;
                 outline: none;
             }}
             QListWidget#SettingsNav::item:hover {{
-                color: #e0e0e0;
-                background: rgba(255, 255, 255, 0.04);
+                color: {Theme.TEXT_PRIMARY};
+                background: {Theme.SURFACE_ELEVATED};
                 border: none;
             }}
         """)
@@ -296,28 +345,59 @@ class SettingsCenterPage(QWidget):
         self.silence_spin.setSingleStep(100)
 
         self.font_combo = QComboBox()
-        for font_name in ("Arial", "Noto Sans JP", "Segoe UI", "Tahoma"):
+        from ui.subtitle_inspector_panel import get_vietnamese_prioritized_fonts
+        font_list = list(get_vietnamese_prioritized_fonts())
+        existing_lower = {f.lower() for f in font_list}
+        for required in ("Segoe UI", "Arial", "Tahoma", "Noto Sans JP"):
+            if required.lower() not in existing_lower:
+                font_list.append(required)
+                existing_lower.add(required.lower())
+        for font_name in font_list:
+            idx = self.font_combo.count()
             self.font_combo.addItem(font_name, font_name)
+            self.font_combo.setItemData(idx, QFont(font_name, 10), Qt.ItemDataRole.FontRole)
+        self.font_combo.view().setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.font_combo.view().setMinimumWidth(240)
+        arial_idx = self.font_combo.findText("Arial", Qt.MatchFlag.MatchFixedString)
+        if arial_idx >= 0:
+            self.font_combo.setCurrentIndex(arial_idx)
         self.size_spin = QSpinBox()
         self.size_spin.setRange(12, 72)
         self.size_spin.setValue(20)
         self.motion_preset_combo = QComboBox()
-        self.motion_preset_combo.addItem("Standard (CrossFade + Fade)", "standard")
-        self.motion_preset_combo.addItem("Minimal (Fade 120ms)", "minimal")
-        self.motion_preset_combo.addItem("Dynamic (Rise & Highlight)", "dynamic")
+        self.motion_preset_combo.addItem("Silk Shimmer (Quét màn & Ánh chữ)", "silk_shimmer")
+        self.motion_preset_combo.addItem("Smooth Reader (Mở tâm & Hiện từ êm)", "smooth_reader")
+        self.motion_preset_combo.addItem("Lead Focus (Rơi nhẹ & Sáng chữ đầu)", "lead_focus")
+        self.motion_preset_combo.addItem("Shutter & Ribbon (Mở rèm & Dải sáng)", "shutter_ribbon")
+        self.motion_preset_combo.addItem("Glitch Snap (Chớp nét nhanh 90ms)", "glitch_snap_preset")
+        self.motion_preset_combo.addItem("Visual Novel (Hộp thoại gõ chữ)", "visual_novel")
+        self.motion_preset_combo.addItem("Slide Breeze (Lướt ngang mượt)", "slide_breeze")
         self.motion_preset_combo.addItem("Off (Tắt chuyển động)", "off")
         self.appear_combo = QComboBox()
-        self.appear_combo.addItem("Fade (Mờ dần)", "fade")
-        self.appear_combo.addItem("Rise (Trượt nhẹ lên)", "rise")
+        self.appear_combo.addItem("Wipe Right (Quét màn trái → phải)", "wipe_right")
+        self.appear_combo.addItem("Curtain Open (Mở màn từ tâm)", "curtain_open")
+        self.appear_combo.addItem("Shutter Open (Mở rèm dọc êm)", "shutter_in")
+        self.appear_combo.addItem("Glitch Snap (Chớp nét nhanh)", "glitch_snap")
+        self.appear_combo.addItem("Slide Left (Trượt từ phải sang)", "slide_left")
+        self.appear_combo.addItem("Drop In (Rơi nhẹ từ trên)", "drop_in")
         self.appear_combo.addItem("Instant (Tức thì)", "instant")
         self.disappear_combo = QComboBox()
-        self.disappear_combo.addItem("Fade (Mờ dần)", "fade")
-        self.disappear_combo.addItem("Drop (Trượt nhẹ xuống)", "drop")
+        self.disappear_combo.addItem("Wipe Out (Cuốn màn sang phải)", "wipe_out")
+        self.disappear_combo.addItem("Curtain Close (Khép màn về tâm)", "curtain_close")
+        self.disappear_combo.addItem("Shutter Close (Khép rèm dọc êm)", "shutter_out")
+        self.disappear_combo.addItem("Glitch Cut (Ngắt chớp nhanh)", "glitch_cut")
+        self.disappear_combo.addItem("Rise Out (Bay nhẹ lên)", "rise_out")
+        self.disappear_combo.addItem("Slide Right (Trượt sang phải)", "slide_right")
         self.disappear_combo.addItem("Instant (Tức thì)", "instant")
         self.text_effect_combo = QComboBox()
         self.text_effect_combo.addItem("Normal (Bình thường)", "normal")
-        self.text_effect_combo.addItem("Reveal (Hiện từng chữ)", "reveal")
-        self.text_effect_combo.addItem("Highlight (Karaoke)", "highlight")
+        self.text_effect_combo.addItem("Shimmer (Quét sáng lướt qua chữ)", "shimmer")
+        self.text_effect_combo.addItem("Smooth Word Fade (Hiện từng từ êm)", "smooth_word_fade")
+        self.text_effect_combo.addItem("Lead Spark (Phóng tia sáng chữ đầu)", "lead_spark")
+        self.text_effect_combo.addItem("Ribbon Sweep (Dải sáng chân chữ)", "ribbon_sweep")
+        self.text_effect_combo.addItem("Typewriter (Gõ chữ + con trỏ)", "typewriter")
+        self.chk_auto_audio_style = QCheckBox("Tự động gán Style theo âm lượng sau khi gen sub")
+        self.chk_auto_audio_style.setChecked(False)
         self._add_page((
             self._section(
                 "Kiểu phụ đề",
@@ -329,6 +409,10 @@ class SettingsCenterPage(QWidget):
                     self._row("Hiệu ứng xuất hiện", "Cách phụ đề xuất hiện.", self.appear_combo),
                     self._row("Hiệu ứng biến mất", "Cách phụ đề biến mất.", self.disappear_combo),
                     self._row("Hiệu ứng chữ", "Hiệu ứng áp dụng lên nội dung phụ đề.", self.text_effect_combo),
+                    self._checkbox_row(
+                        self.chk_auto_audio_style,
+                        "Tự động phân loại Normal, Loud, Whisper dựa trên năng lượng âm thanh.",
+                    ),
                 ),
             ),
         ))
@@ -409,7 +493,7 @@ class SettingsCenterPage(QWidget):
             }}
             QCheckBox[settingsCheckbox="true"]::indicator:unchecked:disabled {{
                 background-color: {Theme.SURFACE};
-                border: 1px solid #475569;
+                border: 1px solid {Theme.BORDER_MUTED};
             }}
         """)
         self.scroll_area = QScrollArea()

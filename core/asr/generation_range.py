@@ -33,18 +33,42 @@ class GenerationRangeValidation:
     generation_range: GenerationRange | None = None
 
 
+def _parse_fractional_ms(raw_frac: str | None) -> int:
+    if not raw_frac:
+        return 0
+    return int(raw_frac.ljust(3, "0")[:3])
+
+
 def parse_timecode_ms(value: str) -> int:
-    match = (
-        re.fullmatch(r"(\d+):(\d{2}):(\d{2}),(\d{3})", value.strip())
-        if isinstance(value, str)
-        else None
-    )
-    if not match:
+    """Parse SRT/short timecodes (HH:MM:SS,mmm | MM:SS.mmm | MM:SS | SS.mmm) into milliseconds."""
+    if not isinstance(value, str):
         raise ValueError("Invalid timecode")
-    hours, minutes, seconds, milliseconds = map(int, match.groups())
-    if minutes >= 60 or seconds >= 60:
+    text = value.strip()
+    if not text:
         raise ValueError("Invalid timecode")
-    return hours * 3600000 + minutes * 60000 + seconds * 1000 + milliseconds
+
+    # HH:MM:SS[,/.mmm]
+    hms = re.fullmatch(r"(\d+):(\d{2}):(\d{2})(?:[,.](\d{1,3}))?", text)
+    if hms:
+        hours, minutes, seconds = int(hms.group(1)), int(hms.group(2)), int(hms.group(3))
+        if minutes >= 60 or seconds >= 60:
+            raise ValueError("Invalid timecode")
+        return hours * 3600000 + minutes * 60000 + seconds * 1000 + _parse_fractional_ms(hms.group(4))
+
+    # MM:SS[,/.mmm]
+    ms = re.fullmatch(r"(\d{1,2}):(\d{2})(?:[,.](\d{1,3}))?", text)
+    if ms:
+        minutes, seconds = int(ms.group(1)), int(ms.group(2))
+        if minutes >= 60 or seconds >= 60:
+            raise ValueError("Invalid timecode")
+        return minutes * 60000 + seconds * 1000 + _parse_fractional_ms(ms.group(3))
+
+    # Plain seconds: SS or SS.mmm / SS,mmm
+    sec = re.fullmatch(r"(\d+)(?:[,.](\d{1,3}))?", text)
+    if sec:
+        return int(sec.group(1)) * 1000 + _parse_fractional_ms(sec.group(2))
+
+    raise ValueError("Invalid timecode")
 
 
 def validate_generation_range(

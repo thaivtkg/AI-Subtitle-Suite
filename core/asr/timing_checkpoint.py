@@ -31,6 +31,7 @@ class TimingCheckpoint:
     vad_max_speech_duration_s: Optional[float] = None
     min_speech_duration_ms: Optional[int] = None
     condition_on_previous_text: Optional[bool] = None
+    moan_filter: Optional[bool] = None
     specialized_model: Optional[str] = None
     
     next_segment_index: int = 1

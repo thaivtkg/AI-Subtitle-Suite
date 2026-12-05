@@ -13,8 +13,8 @@ class WorkspaceService:
         4: "draft",
         5: "export",
         6: "settings",
-        7: "help",
         8: "translation",
+        10: "subtitle_review",
     }
 
     PAGE_TO_NAV_MAP = {
@@ -25,8 +25,10 @@ class WorkspaceService:
         "draft": 4,
         "export": 5,
         "settings": 6,
-        "help": 7,
+        "audio_review": 1,  # Dự án cũ từng lưu tab Kiểm âm đã gỡ -> về Workspace
+        "help": 1,       # Dự án cũ từng lưu tab Help đã gỡ -> về Workspace
         "translation": 8,
+        "subtitle_review": 10,
     }
     
     def __init__(self, main_window, project_service: ProjectService):
@@ -49,19 +51,30 @@ class WorkspaceService:
         except Exception as e:
             print(f"Lỗi capture trang: {e}")
 
-        # 2. Chụp vị trí thanh thời gian của Video Player
-        try:
-            if hasattr(self.ui, 'video_player') and self.ui.video_player.player:
-                workspace.playback_position_ms = self.ui.video_player.player.position()
-        except Exception as e:
-            print(f"Lỗi capture thời gian: {e}")
+        # 2. Chụp vị trí thanh thời gian của Video Player (bảo toàn context Workspace khi Review giữ lease hoặc đang ngoài Workspace)
+        coord = getattr(self.ui, 'playback_coordinator', None)
+        if coord is not None and (
+            (hasattr(coord, "is_review_owner") and coord.is_review_owner())
+            or not coord.is_workspace_mode()
+        ):
+            try:
+                workspace.playback_position_ms = int(coord.workspace_ctx.position_ms)
+                workspace.subtitle_preview_enabled = bool(coord.workspace_ctx.preview_enabled)
+            except Exception as e:
+                print(f"Lỗi capture workspace context từ coordinator: {e}")
+        else:
+            try:
+                if hasattr(self.ui, 'video_player') and self.ui.video_player.player:
+                    workspace.playback_position_ms = self.ui.video_player.player.position()
+            except Exception as e:
+                print(f"Lỗi capture thời gian: {e}")
 
-        # 4. Chụp trạng thái Bật/Tắt hiển thị Phụ đề (Preview)
-        try:
-            if hasattr(self.ui, 'video_player') and hasattr(self.ui.video_player, 'sub_controller'):
-                workspace.subtitle_preview_enabled = getattr(self.ui.video_player.sub_controller, 'is_enabled', True)
-        except Exception as e:
-            print(f"Lỗi capture subtitle toggle: {e}")
+            # 4. Chụp trạng thái Bật/Tắt hiển thị Phụ đề (Preview)
+            try:
+                if hasattr(self.ui, 'video_player') and hasattr(self.ui.video_player, 'sub_controller'):
+                    workspace.subtitle_preview_enabled = getattr(self.ui.video_player.sub_controller, 'is_enabled', True)
+            except Exception as e:
+                print(f"Lỗi capture subtitle toggle: {e}")
         if is_dataclass(workspace) and not isinstance(workspace, type):
             return asdict(workspace)
         return {}
@@ -80,20 +93,23 @@ class WorkspaceService:
         ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".flv", ".m4v", ".ts",
         ".m2ts", ".mp3", ".wav", ".aac", ".flac", ".ogg", ".m4a",
     )
+    _SUBTITLE_EXTS = (".ai-subtitle-draft", ".srt", ".sub.json")
 
     @classmethod
     def _is_editable_subtitle_artifact(cls, artifact) -> bool:
-        import os
         if not artifact or not getattr(artifact, "path", None):
             return False
         path_lower = str(artifact.path).lower()
         if path_lower.endswith(cls._MEDIA_EXTS):
             return False
         art_type = getattr(artifact, "artifact_type", None)
-        if art_type is None:
-            return True
         from core.project.artifact_types import ArtifactType
-        return art_type in (ArtifactType.SUBTITLE, ArtifactType.DRAFT, ArtifactType.TIMING)
+        if not isinstance(art_type, ArtifactType):
+            return True
+        if art_type in (ArtifactType.SUBTITLE, ArtifactType.DRAFT, ArtifactType.TIMING):
+            return True
+        # Legacy projects saved drafts onto an active HARDSUB artifact id; accept only real subtitle/draft files.
+        return art_type == ArtifactType.HARDSUB and path_lower.endswith(cls._SUBTITLE_EXTS)
 
     def _resolve_subtitle_artifact_path(self, project) -> str | None:
         import os
@@ -199,9 +215,17 @@ class WorkspaceService:
                     self.ui._load_context_subtitles(target_artifact_path)
                     print("[DEBUG] Đã ÉP nạp Artifact trực tiếp vào Inline Editor thành công!")
                 
-                # Seek video mượt mà
+                # Seek video mượt mà (có guard project/source/owner/epoch)
                 from PySide6.QtCore import QTimer
-                QTimer.singleShot(500, lambda: self._apply_video_position(workspace.playback_position_ms))
+                coord = getattr(self.ui, "playback_coordinator", None)
+                expected_epoch = int(coord.mode_epoch) if coord is not None else None
+                expected_pid = getattr(project, "project_id", None)
+                QTimer.singleShot(
+                    500,
+                    lambda pos=workspace.playback_position_ms, pid=expected_pid, vp_path=video_path, ep=expected_epoch: self._apply_video_position(
+                        pos, expected_project_id=pid, expected_source_path=vp_path, expected_epoch=ep
+                    ),
+                )
             else:
                 print(f"Không tìm thấy file video gốc: {video_path}")
                 target_artifact_path = self._resolve_subtitle_artifact_path(project)
@@ -215,8 +239,36 @@ class WorkspaceService:
         except Exception as e:
             print(f"Lỗi khi khôi phục Video: {e}")
 
-    def _apply_video_position(self, position_ms: int):
-        """Hàm phụ trợ để Seek video mượt mà sau khi load"""
+    def _apply_video_position(
+        self,
+        position_ms: int,
+        *,
+        expected_project_id: str | None = None,
+        expected_source_path: str | None = None,
+        expected_epoch: int | None = None,
+    ):
+        """Hàm phụ trợ để Seek video mượt mà sau khi load (chỉ seek khi Workspace vẫn đang giữ quyền & khớp source)."""
+        import os
+
+        cur_proj = getattr(self.project_service, "current_project", None)
+        if expected_project_id is not None and getattr(cur_proj, "project_id", None) != expected_project_id:
+            return
+        if expected_source_path is not None and cur_proj is not None:
+            cur_src = getattr(getattr(cur_proj, "source", None), "path", None)
+            if cur_src and os.path.normpath(str(cur_src)) != os.path.normpath(str(expected_source_path)):
+                return
+        coord = getattr(self.ui, "playback_coordinator", None)
+        if coord is not None:
+            if not coord.is_workspace_mode():
+                return
+            if not getattr(coord, "is_owner_visible", False):
+                return
+            if hasattr(coord, "is_review_owner") and coord.is_review_owner():
+                return
+            if expected_epoch is not None and int(coord.mode_epoch) != int(expected_epoch):
+                return
+        if bool(getattr(self.ui, "_pending_review_restore", None)):
+            return
         if hasattr(self.ui, 'video_player') and self.ui.video_player.player:
             self.ui.video_player.set_position(position_ms)
             self.ui.video_player.position_changed(position_ms) # Ép update frame

@@ -74,9 +74,12 @@ class SubtitleGenerationService(QObject):
         self.last_range_reconciliation = None
         self.range_segments_provider = None
         self._generated_segments_count: int = 0
+        self._streamed_batch_segments: List[dict] = []
+        self._is_direct_segment_asr: bool = False
 
         # Optional UI callbacks kept decoupled from the service.
         self.on_progress: Optional[Callable[[int, str], None]] = None
+        self.on_segment_streamed: Optional[Callable[[dict], None]] = None
         self.on_batch_complete: Optional[Callable[[SubtitleGenerationBatch, list], None]] = None
         self.on_error: Optional[Callable[[str], None]] = None
         self.on_finish: Optional[Callable[[], None]] = None
@@ -138,6 +141,8 @@ class SubtitleGenerationService(QObject):
             return
 
         self._is_range_generation = False
+        self._is_direct_segment_asr = False
+        self._streamed_batch_segments = []
 
         artifact = self.artifact_service.get_or_create_artifact()
         if artifact is None:
@@ -147,34 +152,44 @@ class SubtitleGenerationService(QObject):
         timing_segment_cursor = 0
         timing_segment_count = 0
         if request.batch_mode == "segments":
-            all_timing_ranges = self._load_timing_segment_ranges(
-                project, existing_segments=existing_segments
-            )
-            # Bảo toàn toàn bộ các mốc Timing Draft / thủ công đã có trước khi chọn slot trống
-            self._ensure_timing_rows(
-                artifact, all_timing_ranges, existing_segments=existing_segments
-            )
-            artifact_rows = self.artifact_service.load_data(artifact.path).get("segments", [])
-            rows_by_key = {
-                (int(r.get("start_ms", -1)), int(r.get("end_ms", -1))): r
-                for r in artifact_rows
-            }
-            unfilled_indices = [
-                idx
-                for idx, rng in enumerate(all_timing_ranges)
-                if (
-                    rows_by_key.get((int(rng[0]), int(rng[1]))) is None
-                    or (
-                        self._is_unfilled_timing_text(
-                            rows_by_key[(int(rng[0]), int(rng[1]))].get("text")
-                        )
-                        and rows_by_key[(int(rng[0]), int(rng[1]))].get("status") != "generated"
+            all_timing_ranges = []
+            if not getattr(request, "direct_segment_asr", False):
+                try:
+                    all_timing_ranges = self._load_timing_segment_ranges(
+                        project, existing_segments=existing_segments
                     )
+                except (ValueError, RuntimeError, OSError):
+                    all_timing_ranges = []
+            unfilled_indices = []
+            if all_timing_ranges and not getattr(request, "direct_segment_asr", False):
+                # Bảo toàn toàn bộ các mốc Timing Draft / thủ công đã có trước khi chọn slot trống
+                self._ensure_timing_rows(
+                    artifact, all_timing_ranges, existing_segments=existing_segments
                 )
-            ]
+                artifact_rows = self.artifact_service.load_data(artifact.path).get("segments", [])
+                rows_by_key = {
+                    (int(r.get("start_ms", -1)), int(r.get("end_ms", -1))): r
+                    for r in artifact_rows
+                }
+                unfilled_indices = [
+                    idx
+                    for idx, rng in enumerate(all_timing_ranges)
+                    if (
+                        rows_by_key.get((int(rng[0]), int(rng[1]))) is None
+                        or (
+                            self._is_unfilled_timing_text(
+                                rows_by_key[(int(rng[0]), int(rng[1]))].get("text")
+                            )
+                            and rows_by_key[(int(rng[0]), int(rng[1]))].get("status") != "generated"
+                        )
+                    )
+                ]
+            if getattr(request, "direct_segment_asr", False) or not unfilled_indices:
+                self._start_direct_segment_generation(
+                    request, artifact, existing_segments=existing_segments
+                )
+                return
             selected_indices = unfilled_indices[:request.batch_size_value]
-            if not selected_indices:
-                raise ValueError("Tất cả Timing segments đã được điền phụ đề.")
             segment_ranges = [all_timing_ranges[i] for i in selected_indices]
             timing_segment_cursor = selected_indices[0]
             timing_segment_count = selected_indices[-1] - selected_indices[0] + 1
@@ -361,7 +376,15 @@ class SubtitleGenerationService(QObject):
         worker = self.current_worker
         if worker and worker.isRunning():
             worker.cancel()
-        if self.current_checkpoint:
+        partial = list(self._streamed_batch_segments)
+        if not partial and worker is not None:
+            partial = list(getattr(worker, "streamed_segments", None) or [])
+        if partial and not self._is_range_generation and self.current_checkpoint:
+            try:
+                self._commit_streamed_dicts(partial, cancelled=True)
+            except Exception:
+                pass
+        elif self.current_checkpoint:
             self.current_checkpoint.status = "CANCELLED"
             self.current_checkpoint.active_batch = None
             self.current_checkpoint.updated_at = self._now()
@@ -429,6 +452,7 @@ class SubtitleGenerationService(QObject):
                 f"Đã gen {self._generated_segments_count} câu ({start_pct}%)",
             )
 
+        self._streamed_batch_segments = []
         self.current_worker = SubtitleGenerationWorker(
             self.current_request, batch, self.whisper_service
         )
@@ -437,6 +461,10 @@ class SubtitleGenerationService(QObject):
         if hasattr(self.current_worker, "batch_progress_signal"):
             self.current_worker.batch_progress_signal.connect(
                 self._on_worker_batch_progress
+            )
+        if hasattr(self.current_worker, "segment_streamed_signal"):
+            self.current_worker.segment_streamed_signal.connect(
+                self._on_worker_segment_streamed
             )
         self.current_worker.error_signal.connect(self._handle_worker_error)
         # The real QThread always has `finished`; the guard keeps the service
@@ -581,6 +609,26 @@ class SubtitleGenerationService(QObject):
             self.all_checkpoints.pop()
             raise
         self.history_changed.emit()
+
+    def clear_history(self) -> int:
+        """Clear saved generation history checkpoints for the active subtitle source."""
+        self._ensure_history_loaded()
+        project = self.project_service.current_project
+        source_id = getattr(project.state, "active_subtitle_source_id", "default") if project else "default"
+        previous = list(getattr(self, "all_checkpoints", []))
+        remaining = [cp for cp in previous if getattr(cp, "source_id", "default") != source_id]
+        removed_count = len(previous) - len(remaining)
+        if removed_count == 0:
+            return 0
+
+        self.all_checkpoints = remaining
+        try:
+            self._save_history()
+        except Exception:
+            self.all_checkpoints = previous
+            raise
+        self.history_changed.emit()
+        return removed_count
             
     def get_rollback_checkpoint(self, target_count=None, checkpoint_id=None):
         """
@@ -717,6 +765,7 @@ class SubtitleGenerationService(QObject):
                 mark_dirty()
             self.checkpoint_manager.save_checkpoint(self.current_checkpoint)
             self._generated_segments_count += len(reconciled)
+            self._streamed_batch_segments = []
             if self.on_batch_complete:
                 self.on_batch_complete(batch, reconciled)
             # The success signal can be delivered just before QThread.run()
@@ -726,6 +775,263 @@ class SubtitleGenerationService(QObject):
         except Exception as exc:
             batch.status = "STALE" if "STALE_SUBTITLE" in str(exc) else "FAILED"
             self._fail(str(exc))
+
+    def _start_direct_segment_generation(
+        self,
+        request: SubtitleGenerationRequest,
+        artifact,
+        existing_segments=None,
+    ) -> None:
+        """Generate N subtitle segments directly (timing + text) without requiring pre-existing Timing."""
+        from core.asr.TimingBatchWorker import TimingBatchWorker
+        from core.asr.timing_run_request import TimingRunRequest
+
+        project = self._require_project()
+        data = self.artifact_service.load_data(artifact.path)
+        base_rows = list(data.get("segments", []) or [])
+        live_rows = existing_segments
+        if live_rows is None and callable(self.range_segments_provider):
+            try:
+                live_rows = self.range_segments_provider()
+            except Exception:
+                live_rows = None
+        normalized_live = self._extract_live_timing_rows(live_rows) if live_rows else []
+        if normalized_live:
+            # Always keep live editor segments authoritative (handles both start_ms/end_ms and SRT string timestamps)
+            # so direct segment ASR continues cleanly after the last row instead of re-generating duplicates.
+            converted = [
+                {
+                    "id": row["id"],
+                    "start_ms": row["start_ms"],
+                    "end_ms": row["end_ms"],
+                    "text": row["text"],
+                    "words": [],
+                    "status": row.get("status") or ("generated" if row["text"].strip() else "timing"),
+                }
+                for row in normalized_live
+            ]
+            data["segments"] = converted
+            self.artifact_service._save_atomic(artifact.path, data)
+            base_rows = converted
+
+        start_ms = max(
+            (int(row.get("end_ms", 0) or 0) for row in base_rows),
+            default=0,
+        )
+        start_segment_index = len(base_rows) + 1
+
+        self._is_cancelled = False
+        self._is_direct_segment_asr = True
+        self._pending_dispatch = False
+        self._pending_finish = False
+        self._pending_error = None
+        self._terminal_notified = False
+        self._generated_segments_count = 0
+        self._streamed_batch_segments = []
+        self.current_timing_ranges = []
+        self.current_request = request
+        self.current_batches = []
+
+        artifact_hash = self.artifact_service.content_hash(artifact.path)
+        self.current_checkpoint = SubtitleGenerationCheckpoint(
+            project_id=project.project_id,
+            source_fingerprint=project.source.fingerprint,
+            request_id=request.request_id,
+            subtitle_artifact_id=artifact.artifact_id,
+            artifact_revision=artifact.revision,
+            completed_batches=[],
+            request_data=asdict(request),
+            batches_data=[],
+            active_batch={"batch_id": "direct_segments", "start_ms": start_ms, "status": "RUNNING"},
+            next_start_ms=start_ms,
+            detected_language=None,
+            updated_at=self._now(),
+            artifact_content_hash=artifact_hash,
+            timing_segment_cursor=len(base_rows),
+            timing_segment_count=request.batch_size_value,
+        )
+        self.checkpoint_manager.save_checkpoint(self.current_checkpoint)
+
+        timing_req = TimingRunRequest(
+            video_path=request.video_path,
+            start_ms=start_ms,
+            target_segment_count=request.batch_size_value,
+            overlap_ms=min(request.overlap_ms, 800),
+            max_window_ms=120000,
+            model_size=request.model_size,
+            compute_type=request.compute_type,
+            use_vad=request.use_vad,
+            min_silence_ms=request.min_silence_ms,
+            fix_overlap=True,
+            overlap_gap_ms=50,
+            language=request.language,
+            vad_preset=getattr(request, "vad_preset", None),
+            vad_threshold=request.vad_threshold,
+            vad_speech_pad_ms=request.vad_speech_pad_ms,
+            vad_max_speech_duration_s=request.vad_max_speech_duration_s,
+            min_speech_duration_ms=request.min_speech_duration_ms or 120,
+            start_segment_index=start_segment_index,
+            speech_filter=request.speech_filter,
+            moan_filter=request.moan_filter,
+            initial_prompt=request.prompt_context or "",
+            hotwords=request.hotwords or "",
+            patience=request.patience,
+            hallucination_silence_threshold=request.hallucination_silence_threshold,
+            tail_pad_ms=180,
+            condition_on_previous_text=request.condition_on_previous_text,
+            include_text=True,
+        )
+        self._notify_progress(
+            2,
+            f"Đang tạo phụ đề trực tiếp từ câu {start_segment_index} · 0/{request.batch_size_value} câu (2%)",
+        )
+        if getattr(self, "whisper_service", None) is not None and callable(
+            getattr(self.whisper_service, "unload_model", None)
+        ):
+            self.whisper_service.unload_model()
+        worker = TimingBatchWorker(timing_req)
+        self.current_worker = worker
+        worker.progress_signal.connect(
+            lambda pct, msg: self._notify_progress(pct, msg.replace("Timing", "phụ đề"))
+        )
+        worker.segment_streamed_signal.connect(self._on_direct_segment_streamed)
+        worker.finished_signal.connect(self._on_direct_segment_finished)
+        worker.error_signal.connect(self._handle_worker_error)
+        if hasattr(worker, "finished"):
+            worker.finished.connect(self._on_worker_finished_signal)
+        worker.start()
+
+    @Slot(dict)
+    def _on_direct_segment_streamed(self, seg_dict: dict) -> None:
+        if self._is_cancelled:
+            return
+        self._streamed_batch_segments.append(dict(seg_dict))
+        if callable(self.on_segment_streamed):
+            self.on_segment_streamed(dict(seg_dict))
+
+    @Slot(object, dict)
+    def _on_worker_segment_streamed(self, _batch, seg_dict: dict) -> None:
+        if self._is_cancelled:
+            return
+        self._streamed_batch_segments.append(dict(seg_dict))
+        if callable(self.on_segment_streamed):
+            self.on_segment_streamed(dict(seg_dict))
+
+    @Slot(list, bool)
+    def _on_direct_segment_finished(self, new_segments: list, is_end_of_source: bool) -> None:
+        if self._is_cancelled or not self.current_checkpoint:
+            return
+        try:
+            self._commit_streamed_dicts(
+                new_segments, cancelled=False, is_end_of_source=is_end_of_source
+            )
+            self._pending_finish = True
+            self._complete_terminal_if_idle()
+        except Exception as exc:
+            self._fail(str(exc))
+
+    def _commit_streamed_dicts(
+        self,
+        raw_dicts: list[dict],
+        *,
+        cancelled: bool = False,
+        is_end_of_source: bool = False,
+    ) -> list[WhisperSegmentResult]:
+        """Commit streamed segment dicts (full direct batch or partial cancelled batch) into canonical artifact."""
+        if not self.current_checkpoint:
+            return []
+        artifact = self.artifact_service.get_or_create_artifact()
+        if artifact is None:
+            return []
+        converted = [
+            WhisperSegmentResult(
+                start_ms=int(item.get("start_ms", 0) or 0),
+                end_ms=int(item.get("end_ms", 0) or 0),
+                text=str(item.get("text", "") or "").strip(),
+            )
+            for item in raw_dicts
+            if int(item.get("end_ms", 0) or 0) > int(item.get("start_ms", 0) or 0)
+            and str(item.get("text", "") or "").strip()
+        ]
+        self._streamed_batch_segments = []
+        if not converted:
+            self.current_checkpoint.status = "CANCELLED" if cancelled else "COMPLETED"
+            self.current_checkpoint.active_batch = None
+            self.current_checkpoint.updated_at = self._now()
+            self._save_checkpoint()
+            if not cancelled:
+                self._notify_progress(100, "Không tìm thấy thêm đoạn thoại mới.")
+            return []
+
+        data = self.artifact_service.load_data(artifact.path)
+        existing = data.get("segments", [])
+        use_fill_timing = (
+            self.current_request is not None
+            and self.current_request.batch_mode == "segments"
+            and not self._is_direct_segment_asr
+            and bool(self.current_timing_ranges)
+        )
+        if use_fill_timing:
+            aligned = self._align_text_to_timing_ranges(converted, self.current_timing_ranges)
+            reconciled = self._fill_timing_rows(existing, aligned)
+        else:
+            reconciled = BoundaryReconciler.reconcile(existing, converted)
+            existing.extend(
+                {
+                    "id": str(uuid.uuid4()),
+                    "start_ms": seg.start_ms,
+                    "end_ms": seg.end_ms,
+                    "text": seg.text,
+                    "words": seg.words,
+                    "status": "generated",
+                }
+                for seg in reconciled
+            )
+        existing.sort(key=lambda seg: (seg["start_ms"], seg["end_ms"]))
+        data["segments"] = existing
+        self.artifact_service._save_atomic(artifact.path, data)
+
+        artifact.revision += 1
+        artifact.updated_at = self._now()
+        self.create_history_checkpoint(existing, is_range=False)
+        self.current_checkpoint.artifact_revision = artifact.revision
+        self.current_checkpoint.artifact_content_hash = self.artifact_service.content_hash(
+            artifact.path
+        )
+        self.current_checkpoint.active_batch = None
+        self.current_checkpoint.next_start_ms = max(seg.end_ms for seg in reconciled) if reconciled else self.current_checkpoint.next_start_ms
+        self.current_checkpoint.status = "CANCELLED" if cancelled else "COMPLETED"
+        self.current_checkpoint.updated_at = self._now()
+        mark_dirty = getattr(self.project_service, "mark_dirty", None)
+        if mark_dirty:
+            mark_dirty()
+        self._save_checkpoint()
+        self._generated_segments_count += len(reconciled)
+
+        now_iso = self._now()
+        synthetic_batch = SubtitleGenerationBatch(
+            batch_id="direct_segments" if self._is_direct_segment_asr else "partial_cancelled",
+            start_ms=min(seg.start_ms for seg in reconciled) if reconciled else 0,
+            end_ms=max(seg.end_ms for seg in reconciled) if reconciled else 0,
+            status="CANCELLED" if cancelled else "COMPLETED",
+            revision=artifact.revision,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        if self.on_batch_complete and reconciled:
+            self.on_batch_complete(synthetic_batch, reconciled)
+        if cancelled:
+            self._notify_progress(
+                100,
+                f"Đã dừng — đã giữ lại {len(reconciled)} câu vừa tạo.",
+            )
+        else:
+            tail_note = " (đến cuối video)" if is_end_of_source else ""
+            self._notify_progress(
+                100,
+                f"Hoàn tất tạo phụ đề · Đã gen {len(reconciled)} câu mới{tail_note} (100%).",
+            )
+        return reconciled
 
     @Slot(int, int)
     def _on_worker_batch_progress(self, batch_seg_count: int, seg_end_ms: int) -> None:

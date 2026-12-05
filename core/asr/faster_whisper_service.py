@@ -18,6 +18,91 @@ from core.runtime.runtime_paths import RuntimePaths
 from core.project.model_manager import ModelManager, ModelStorageError
 
 
+def is_cuda_oom_error(exc: BaseException) -> bool:
+    """Return True if exc (or its cause chain) indicates a CUDA out-of-memory error."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).lower()
+        if (
+            "out of memory" in msg
+            or "cuda_error_out_of_memory" in msg
+            or "cublas_status_alloc_failed" in msg
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def release_cuda_memory() -> None:
+    """Trigger GC and clear PyTorch CUDA cache safely to reclaim fragmented VRAM."""
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def build_whisper_fallback_candidates(device: str, compute_type: str) -> list[tuple[str, str]]:
+    """Return ordered (device, compute_type) attempts stepping down precision before CPU fallback."""
+    eff_device = device or "cpu"
+    eff_compute = compute_type or ("int8" if eff_device != "cuda" else "float16")
+    candidates: list[tuple[str, str]] = [(eff_device, eff_compute)]
+    if eff_device == "cuda":
+        for next_compute in ("int8_float16", "int8"):
+            if (eff_device, next_compute) in candidates:
+                continue
+            if eff_compute == "int8" and next_compute == "int8_float16":
+                continue
+            candidates.append((eff_device, next_compute))
+        candidates.append(("cpu", "int8"))
+    return candidates
+
+
+def load_whisper_model_with_oom_fallback(
+    model_path: str,
+    *,
+    device: str,
+    compute_type: str,
+    download_root: str,
+    local_files_only: bool,
+    log_fn: Optional[Callable[[str], None]] = None,
+):
+    """Instantiate WhisperModel, automatically downgrading precision or falling back to CPU on CUDA OOM."""
+    from faster_whisper import WhisperModel
+
+    candidates = build_whisper_fallback_candidates(device, compute_type)
+    for idx, (cand_device, cand_compute) in enumerate(candidates):
+        try:
+            model = WhisperModel(
+                model_path,
+                device=cand_device,
+                compute_type=cand_compute,
+                download_root=download_root,
+                local_files_only=local_files_only,
+            )
+            return model, cand_device, cand_compute
+        except Exception as exc:
+            has_next = idx + 1 < len(candidates)
+            if has_next and is_cuda_oom_error(exc):
+                release_cuda_memory()
+                next_device, next_compute = candidates[idx + 1]
+                msg = (
+                    f"[ASR] Thiếu VRAM khi nạp model ({cand_device}/{cand_compute}) "
+                    f"➔ Tự động chuyển sang {next_device}/{next_compute}."
+                )
+                if callable(log_fn):
+                    log_fn(msg)
+                else:
+                    print(msg, flush=True)
+                continue
+            raise
+
+
 def should_downgrade_to_int8_float16(threshold: float = 0.65) -> Tuple[bool, float]:
     """Kiểm tra mức sử dụng VRAM qua nvcuda.dll (<0.05ms); trả về (True, ratio) khi vượt threshold hoặc GPU <= 4.5GB VRAM."""
     try:
@@ -90,12 +175,19 @@ class FasterWhisperService:
         self.current_compute_type: Optional[str] = None
         self._vram_downgraded: bool = False
         self._batch_progress_callback: Optional[Callable[[int, int], None]] = None
+        self._segment_stream_callback: Optional[Callable[[dict], None]] = None
 
     def set_batch_progress_callback(
         self, callback: Optional[Callable[[int, int], None]]
     ) -> None:
         """Register an optional (segment_count, segment_end_ms) callback for the active batch."""
         self._batch_progress_callback = callback
+
+    def set_segment_stream_callback(
+        self, callback: Optional[Callable[[dict], None]]
+    ) -> None:
+        """Register an optional per-segment callback emitting {start_ms, end_ms, text} live."""
+        self._segment_stream_callback = callback
 
     def is_loaded(self, model_size: str, compute_type: str) -> bool:
         if self.model is None:
@@ -408,23 +500,27 @@ class FasterWhisperService:
             return
 
         self.unload_model()
+        if self.device == "cuda":
+            release_cuda_memory()
+        requested_device = self.device
         try:
-            from faster_whisper import WhisperModel
-
             model_path = ModelManager.get_model_path_for_inference(model_size)
             models_dir = RuntimePaths.get_models_dir()
             if model_path == model_size or model_path == ModelManager.resolve_repo_id(model_size):
                 models_dir = ModelManager.prepare_models_storage("load model")
             ModelManager.ensure_windows_hf_no_symlink()
-            self.model = WhisperModel(
+            self.model, loaded_device, loaded_compute = load_whisper_model_with_oom_fallback(
                 model_path,
                 device=self.device,
                 compute_type=effective_compute,
                 download_root=str(models_dir),
                 local_files_only=os.path.isdir(model_path),
             )
+            self.device = loaded_device
             self.current_model_size = model_size
-            self.current_compute_type = effective_compute
+            self.current_compute_type = loaded_compute
+            if loaded_device != requested_device or loaded_compute != compute_type:
+                self._vram_downgraded = True
         except ModelStorageError:
             raise
         except Exception as exc:
@@ -436,14 +532,7 @@ class FasterWhisperService:
         self.current_model_size = None
         self.current_compute_type = None
         if had_model:
-            try:
-                gc.collect()
-                import torch
-
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
+            release_cuda_memory()
 
     def transcribe_batch(
         self,
@@ -531,13 +620,13 @@ class FasterWhisperService:
             # contract unambiguous for both VAD and non-VAD transcription.
             input_path, temp_dir = self._extract_batch_audio(request, batch)
             timestamp_offset_ms = batch.start_ms
+            req_hst = getattr(request, "hallucination_silence_threshold", None)
+            effective_hst = 1.0 if req_hst is None else float(req_hst)
+            if (request.use_vad or effective_word_ts) and effective_hst > 0:
+                transcribe_options["hallucination_silence_threshold"] = effective_hst
             if request.use_vad:
                 ensure_silero_vad_anti_saturation_patch()
                 transcribe_options["vad_filter"] = True
-                req_hst = getattr(request, "hallucination_silence_threshold", None)
-                effective_hst = 1.0 if req_hst is None else float(req_hst)
-                if effective_hst > 0:
-                    transcribe_options["hallucination_silence_threshold"] = effective_hst
                 vad_params = {
                     "min_silence_duration_ms": effective_min_silence,
                     "min_speech_duration_ms": int(getattr(request, "min_speech_duration_ms", None) or 500),
@@ -555,10 +644,11 @@ class FasterWhisperService:
             progress_cb = (
                 on_progress if on_progress is not None else self._batch_progress_callback
             )
+            segment_cb = self._segment_stream_callback
 
             moan_filter_enabled = bool(getattr(request, "moan_filter", False))
 
-            def _consume_segments(segments_iter):
+            def _consume_segments(segments_iter, slice_offset_ms: int = 0):
                 collected = []
                 valid_count = 0
                 for seg in segments_iter:
@@ -576,8 +666,23 @@ class FasterWhisperService:
                         )
                     ):
                         valid_count += 1
+                        if callable(segment_cb):
+                            abs_start_ms = batch.start_ms + slice_offset_ms + max(
+                                0, int(float(getattr(seg, "start", 0.0) or 0.0) * 1000)
+                            )
+                            abs_end_ms = batch.start_ms + slice_offset_ms + max(
+                                0, int(float(getattr(seg, "end", 0.0) or 0.0) * 1000)
+                            )
+                            if abs_end_ms > abs_start_ms:
+                                segment_cb(
+                                    {
+                                        "start_ms": abs_start_ms,
+                                        "end_ms": abs_end_ms,
+                                        "text": seg_text,
+                                    }
+                                )
                     if callable(progress_cb):
-                        seg_end_ms = max(
+                        seg_end_ms = slice_offset_ms + max(
                             0, int(float(getattr(seg, "end", 0.0) or 0.0) * 1000)
                         )
                         progress_cb(valid_count or len(collected), seg_end_ms)
@@ -585,30 +690,32 @@ class FasterWhisperService:
 
             batch_dur_s = max(0.0, (batch.end_ms - batch.start_ms) / 1000.0)
 
-            def _run_model_with_oom_guard(target_audio: str, opts: dict):
+            def _run_model_with_oom_guard(target_audio: str, opts: dict, slice_offset_ms: int = 0):
                 self._enforce_kotoba_guard(effective_model_size, opts)
                 try:
                     segments, info_obj = self.model.transcribe(target_audio, **opts)
-                    seg_list, was_cancelled = _consume_segments(segments)
+                    seg_list, was_cancelled = _consume_segments(segments, slice_offset_ms=slice_offset_ms)
                     return seg_list, info_obj, was_cancelled
-                except RuntimeError as oom_exc:
-                    if (
-                        "out of memory" in str(oom_exc).lower()
-                        and self.device == "cuda"
-                        and self.current_compute_type == "float16"
-                    ):
-                        target_size = self.current_model_size or request.model_size
-                        print(
-                            "[ASR] Phát hiện tràn VRAM (OOM) ➔ Tự động chuyển sang int8_float16.",
-                            flush=True,
-                        )
-                        self.unload_model()
-                        self.load_model(target_size, "int8_float16")
-                        self._vram_downgraded = True
-                        self._enforce_kotoba_guard(effective_model_size, opts)
-                        segments, info_obj = self.model.transcribe(target_audio, **opts)
-                        seg_list, was_cancelled = _consume_segments(segments)
-                        return seg_list, info_obj, was_cancelled
+                except Exception as oom_exc:
+                    if is_cuda_oom_error(oom_exc) and self.device == "cuda":
+                        fallback_chain = build_whisper_fallback_candidates(
+                            self.device, self.current_compute_type or "float16"
+                        )[1:]
+                        if fallback_chain:
+                            next_device, next_compute = fallback_chain[0]
+                            target_size = self.current_model_size or request.model_size
+                            print(
+                                f"[ASR] Phát hiện tràn VRAM (OOM) khi nhận diện ➔ Tự động chuyển sang {next_device}/{next_compute}.",
+                                flush=True,
+                            )
+                            self.unload_model()
+                            self.device = next_device
+                            self.load_model(target_size, next_compute)
+                            self._vram_downgraded = True
+                            self._enforce_kotoba_guard(effective_model_size, opts)
+                            segments, info_obj = self.model.transcribe(target_audio, **opts)
+                            seg_list, was_cancelled = _consume_segments(segments, slice_offset_ms=slice_offset_ms)
+                            return seg_list, info_obj, was_cancelled
                     raise
 
             raw_seg_list = None
@@ -652,7 +759,7 @@ class FasterWhisperService:
                                 if slice_wav and self._slice_wav_segment(input_path, sp_start, sp_end, slice_wav):
                                     slice_opts = dict(transcribe_options)
                                     part_segs, _part_info, part_cancelled = _run_model_with_oom_guard(
-                                        slice_wav, slice_opts
+                                        slice_wav, slice_opts, slice_offset_ms=int(round(sp_start * 1000))
                                     )
                                     if detected_info_lang is None:
                                         detected_info_lang = getattr(_part_info, "language", None)

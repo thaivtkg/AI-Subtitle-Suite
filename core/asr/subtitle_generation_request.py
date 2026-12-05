@@ -37,10 +37,12 @@ class SubtitleGenerationRequest:
     no_speech_threshold: Optional[float] = None
     log_prob_threshold: Optional[float] = None
     speech_filter: bool = False
+    moan_filter: bool = False
     hotwords: str = ""
     reference_context: str = ""
     patience: Optional[float] = None
     hallucination_silence_threshold: Optional[float] = None
+    direct_segment_asr: bool = False
 
     def __post_init__(self) -> None:
         if self.batch_mode not in {"time", "segments"}:

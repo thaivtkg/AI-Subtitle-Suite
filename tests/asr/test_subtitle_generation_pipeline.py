@@ -655,7 +655,7 @@ class TestSubtitleGenerationIntegration(unittest.TestCase):
         panel.generation_service = SubtitleService()
         panel._set_ui_state_running = lambda: None
         panel._on_resume_clicked()
-        self.assertEqual(panel.timing_resume_requested.calls, [(10, {'model_size': 'large-v3', 'compute_type': 'float16', 'use_vad': True, 'min_silence_ms': 350, 'fix_overlap': True, 'overlap_gap_ms': 50, 'overlap_ms': 800, 'max_window_ms': 120000, 'vad_preset': 'standard', 'vad_threshold': 0.25, 'vad_speech_pad_ms': 350, 'vad_max_speech_duration_s': 8.0, 'apply_preset_to_rescan': False, 'condition_on_previous_text': True, 'word_timestamps': False})])
+        self.assertEqual(panel.timing_resume_requested.calls, [(10, {'model_size': 'large-v3', 'compute_type': 'float16', 'use_vad': True, 'min_silence_ms': 350, 'fix_overlap': True, 'overlap_gap_ms': 50, 'overlap_ms': 800, 'max_window_ms': 120000, 'vad_preset': 'standard', 'vad_threshold': 0.25, 'vad_speech_pad_ms': 350, 'vad_max_speech_duration_s': 8.0, 'apply_preset_to_rescan': False, 'condition_on_previous_text': True, 'moan_filter': False, 'word_timestamps': False})])
         self.assertEqual(panel.generation_service.resume_calls, 0)
 
     def test_unfinished_timing_checkpoint_makes_resume_available_in_timing_mode(self):
@@ -772,7 +772,7 @@ class TestSubtitleGenerationIntegration(unittest.TestCase):
         panel._on_generate_clicked()
         self.assertTrue(panel.cmb_batch_mode.enabled)
         self.assertEqual(panel.cmb_batch_mode.index_changes, [])
-        self.assertEqual(panel.timing_start_requested.calls, [(10, {'model_size': 'large-v3', 'compute_type': 'float16', 'use_vad': True, 'min_silence_ms': 350, 'fix_overlap': True, 'overlap_gap_ms': 50, 'overlap_ms': 800, 'max_window_ms': 120000, 'vad_preset': 'standard', 'vad_threshold': 0.25, 'vad_speech_pad_ms': 350, 'vad_max_speech_duration_s': 8.0, 'apply_preset_to_rescan': False, 'condition_on_previous_text': True, 'word_timestamps': False})])
+        self.assertEqual(panel.timing_start_requested.calls, [(10, {'model_size': 'large-v3', 'compute_type': 'float16', 'use_vad': True, 'min_silence_ms': 350, 'fix_overlap': True, 'overlap_gap_ms': 50, 'overlap_ms': 800, 'max_window_ms': 120000, 'vad_preset': 'standard', 'vad_threshold': 0.25, 'vad_speech_pad_ms': 350, 'vad_max_speech_duration_s': 8.0, 'apply_preset_to_rescan': False, 'condition_on_previous_text': True, 'moan_filter': False, 'word_timestamps': False})])
 
     def test_timing_generate_continues_from_existing_checkpoint(self):
         """Generate resumes Timing at the checkpoint instead of restarting at segment 1."""
@@ -819,7 +819,7 @@ class TestSubtitleGenerationIntegration(unittest.TestCase):
         with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):
             panel._on_generate_clicked()
         self.assertEqual(panel.timing_start_requested.calls, [])
-        self.assertEqual(panel.timing_resume_requested.calls, [(10, {'model_size': 'large-v3', 'compute_type': 'float16', 'use_vad': True, 'min_silence_ms': 350, 'fix_overlap': True, 'overlap_gap_ms': 50, 'overlap_ms': 800, 'max_window_ms': 120000, 'vad_preset': 'standard', 'vad_threshold': 0.25, 'vad_speech_pad_ms': 350, 'vad_max_speech_duration_s': 8.0, 'apply_preset_to_rescan': False, 'condition_on_previous_text': True, 'word_timestamps': False})])
+        self.assertEqual(panel.timing_resume_requested.calls, [(10, {'model_size': 'large-v3', 'compute_type': 'float16', 'use_vad': True, 'min_silence_ms': 350, 'fix_overlap': True, 'overlap_gap_ms': 50, 'overlap_ms': 800, 'max_window_ms': 120000, 'vad_preset': 'standard', 'vad_threshold': 0.25, 'vad_speech_pad_ms': 350, 'vad_max_speech_duration_s': 8.0, 'apply_preset_to_rescan': False, 'condition_on_previous_text': True, 'moan_filter': False, 'word_timestamps': False})])
 
     def test_asr_allows_segment_batching_from_draft_timing_artifact(self):
         """Full Subtitle may use real Timing ranges before Timing reaches READY."""
@@ -853,6 +853,7 @@ class TestSubtitleGenerationIntegration(unittest.TestCase):
         self.assertTrue(panel.cmb_batch_mode.item_enabled)
 
     def test_refresh_batch_mode_availability_hides_row_when_no_timing(self):
+        """Option A: Segment-based (Count) stays enabled in both Full Subtitle (Direct ASR) and Timing modes."""
         project_service = types.SimpleNamespace(current_project=types.SimpleNamespace(state=types.SimpleNamespace(timing_status=None, timing=types.SimpleNamespace(timing_artifact_id=None))), artifact_store=types.SimpleNamespace(get=lambda artifact_id: None))
         panel = SubtitleGenerationPanel.__new__(SubtitleGenerationPanel)
         panel.cmb_mode = types.SimpleNamespace(currentData=lambda: 'asr')
@@ -862,8 +863,8 @@ class TestSubtitleGenerationIntegration(unittest.TestCase):
         panel.cmb_batch_mode.addItem('Segment-based (Count)', 'segments')
         panel.generation_service = types.SimpleNamespace(project_service=project_service)
         panel.refresh_batch_mode_availability()
-        self.assertFalse(panel.cmb_batch_mode.model().item(1).isEnabled())
-        self.assertTrue(panel.cmb_batch_mode.view().isRowHidden(1))
+        self.assertTrue(panel.cmb_batch_mode.model().item(1).isEnabled())
+        self.assertFalse(panel.cmb_batch_mode.view().isRowHidden(1))
         panel.cmb_mode = types.SimpleNamespace(currentData=lambda: 'timing')
         panel.refresh_batch_mode_availability()
         self.assertTrue(panel.cmb_batch_mode.model().item(1).isEnabled())
@@ -1042,7 +1043,7 @@ class TestTimingDraftSettingsContract(unittest.TestCase):
         panel.spin_overlap_gap = _TimingSettingsControl(value=50)
         panel._on_generate_clicked()
         settings = panel.timing_start_requested.calls[0][1]
-        self.assertEqual(settings, {'model_size': 'large-v3-turbo', 'compute_type': 'float16', 'use_vad': True, 'min_silence_ms': 350, 'fix_overlap': True, 'overlap_gap_ms': 50, 'overlap_ms': 800, 'max_window_ms': 120000, 'vad_preset': 'standard', 'vad_threshold': 0.25, 'vad_speech_pad_ms': 350, 'vad_max_speech_duration_s': 8.0, 'apply_preset_to_rescan': False, 'condition_on_previous_text': True, 'word_timestamps': False})
+        self.assertEqual(settings, {'model_size': 'large-v3-turbo', 'compute_type': 'float16', 'use_vad': True, 'min_silence_ms': 350, 'fix_overlap': True, 'overlap_gap_ms': 50, 'overlap_ms': 800, 'max_window_ms': 120000, 'vad_preset': 'standard', 'vad_threshold': 0.25, 'vad_speech_pad_ms': 350, 'vad_max_speech_duration_s': 8.0, 'apply_preset_to_rescan': False, 'condition_on_previous_text': True, 'moan_filter': False, 'word_timestamps': False})
 
     def test_t7_timing_resume_reconstructs_request_from_checkpoint(self):
         resolver = getattr(TimingBatchService, '_settings_from_checkpoint', None)

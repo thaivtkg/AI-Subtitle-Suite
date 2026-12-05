@@ -30,7 +30,7 @@ class NavigationAdapter(QObject):
     ROUTE_MAP = {
         "dashboard": 0, "workspace": 1, "queue": 2,
         "draft_center": 3, "export_center": 4, "settings": 5,
-        "help": 6,
+        "subtitle_review": 6,
     }
     INDEX_MAP = {index: route for route, index in ROUTE_MAP.items()}
 
@@ -142,7 +142,7 @@ class NavigationAdapter(QObject):
 class MainWindowRouter(AppRouter):
     """Concrete adapter for MainWindow, AnimatedStack, and workspace dock tabs."""
 
-    INDEX_TO_NAV_INDEX = {0: 0, 1: 1, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7}
+    INDEX_TO_NAV_INDEX = {0: 0, 1: 1, 2: 3, 3: 4, 4: 5, 5: 6, 6: 10}
     SUBROUTE_TO_TAB = {"generate": 0, "context": 1, "style": 2, "quality": 3, "log": 4}
     TAB_TO_SUBROUTE = {index: name for name, index in SUBROUTE_TO_TAB.items()}
 

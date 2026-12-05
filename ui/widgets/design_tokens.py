@@ -1,66 +1,66 @@
-"""Single source of truth for the UI: legacy palette identity + P0 visual grammar.
+"""Single source of truth for the UI: Obsidian Pro DAW design system.
 
-Colors are the original AI Subtitle Studio palette (deep slate/navy surfaces,
-indigo primary, sky-blue accent, pink secondary gradient) re-expressed as semantic tokens.
-Geometry follows the locked P0 grammar:
-Control 8px / Surface 16px / Glass 24px / Pill for primary actions.
+Neutral charcoal surfaces (#0C0D10 -> #14161B -> #1C1F26 -> #262A34) preserve
+video color fidelity, paired with crisp 1px borders, Indigo primary CTA (#5B5BF0),
+Sky Cyan focus/waveform accent (#38BDF8), high-contrast neutral typography, and
+tabular monospace timecodes.
 `ui.theme.Theme` aliases these values for backward compatibility.
 """
 
 
 class ColorToken:
-    # Surfaces (Studio Slate / Charcoal Neutral Palette)
-    BG_APP = "#0B0F17"           # Deep Obsidian Slate (Main backdrop)
-    SURFACE = "#151B28"          # Charcoal Surface (Panels, Sidebars, Cards)
-    SURFACE_ELEVATED = "#1E293B" # Slate 800 Elevated (Active panels, containers)
-    SURFACE_SOFT = "#334155"     # Slate 700 Soft (Hover, dividers, chips)
-    BORDER = "#1E293B"           # Slate 800 Subtle border
-    BORDER_MUTED = "#334155"     # Slate 700 Hairline border
+    # Surfaces (Obsidian Pro DAW — Neutral Charcoal)
+    BG_APP = "#0C0D10"           # Deep Neutral Charcoal (Main backdrop)
+    SURFACE = "#14161B"          # Charcoal Surface (Panels, Sidebars, Table container)
+    SURFACE_ELEVATED = "#1C1F26" # Elevated Surface (Inputs, ComboBox, SpinBox, Cards)
+    SURFACE_SOFT = "#262A34"     # Hover control, Chip, Secondary toolbar buttons
+    BORDER = "#232732"           # Primary 1px panel/region border
+    BORDER_MUTED = "#343A49"     # Stronger 1px border for interactive controls & dividers
 
-    # Single Accent: Indigo / Sky (Eliminating #EC4899 and glowing #38BDF8)
-    PRIMARY = "#4F46E5"          # Indigo 600 (Primary action)
-    PRIMARY_HOVER = "#6366F1"    # Indigo 500
-    PRIMARY_PRESSED = "#4338CA"  # Indigo 700
-    PRIMARY_PINK = "#4F46E5"     # Deprecated alias to Primary
+    # Primary & Accent (Indigo CTA + Sky Cyan DAW Accent)
+    PRIMARY = "#5B5BF0"          # Indigo Primary CTA (Generate, Save, Export)
+    PRIMARY_HOVER = "#6E6EF5"    # Primary hover state
+    PRIMARY_PRESSED = "#4B4BD8"  # Primary pressed state
+    PRIMARY_PINK = "#5B5BF0"     # Deprecated alias to Primary
     PRIMARY_GREEN = "#10B981"    # Emerald 500 (Status only)
-    PRIMARY_GRADIENT = "#4F46E5" # Single-hue solid primary
-    ACCENT = "#6366F1"           # Clean Indigo accent (Focus ring / Active tag)
-    ACCENT_HOVER = "#4F46E5"
+    PRIMARY_GRADIENT = "#5B5BF0" # Single-hue solid primary
+    ACCENT = "#38BDF8"           # Sky Cyan (Waveform, Focus ring, Active tab indicator)
+    ACCENT_HOVER = "#7DD3FC"     # Lighter Sky Cyan hover
 
     # Semantic Status
-    SUCCESS = "#10B981"
-    DANGER = "#EF4444"
-    WARNING = "#F59E0B"
-    INFO = "#3B82F6"
+    SUCCESS = "#10B981"          # Complete / Valid / Clean
+    DANGER = "#EF4444"           # Playhead / Delete / Error
+    WARNING = "#F59E0B"          # Overlap / Gap / High CPS
+    INFO = "#38BDF8"             # Informational accent
 
-    # Text hierarchy (Slate typography)
-    TEXT_PRIMARY = "#F8FAFC"       # Slate 50
-    TEXT_SECONDARY = "#94A3B8"     # Slate 400
-    TEXT_MUTED = "#64748B"         # Slate 500
-    TEXT_DISABLED = "#475569"      # Slate 600
+    # Text hierarchy (High-contrast neutral typography)
+    TEXT_PRIMARY = "#F3F5F8"     # Subtitle content & headings (17.5:1 on BG_APP)
+    TEXT_SECONDARY = "#9CA3B2"   # Labels, metadata (7.3:1 on BG_APP)
+    TEXT_MUTED = "#6E7687"       # Hints, placeholders (4.6:1 on BG_APP)
+    TEXT_DISABLED = "#4B5262"    # Disabled text
 
     # Interaction overlays
-    GLASS_SURFACE = "rgba(21, 27, 40, 0.85)"
-    GLASS_EDGE = "rgba(255, 255, 255, 0.05)"
+    GLASS_SURFACE = "rgba(20, 22, 27, 0.92)"
+    GLASS_EDGE = "rgba(255, 255, 255, 0.06)"
     GLASS_EDGE_TOP = "rgba(255, 255, 255, 0.10)"
     HOVER_OVERLAY = "rgba(255, 255, 255, 0.05)"
-    SELECTED_SURFACE = "rgba(79, 70, 229, 0.16)"
+    SELECTED_SURFACE = "rgba(56, 189, 248, 0.14)"
 
 
 class RadiusToken:
-    INNER = 4      # Checkbox, radio, scrollbar handle, tiny tags
-    CONTROL = 8    # Input, combo, buttons, tabs, list items (6-8px standard)
-    SURFACE = 12   # Content surfaces, cards, dialogs, popovers (10-12px nested)
-    FLOATING = 12  # Glass outer (sidebar dock, overlays)
-    PILL = 8       # Primary actions standardize to 8px control radius (eliminated 999px)
+    INNER = 4      # Checkbox, radio, scrollbar handle, mini badges, segment tags
+    CONTROL = 8    # Input, combo, buttons, tabs, list items
+    SURFACE = 12   # Content surfaces, cards, dialogs, popovers
+    FLOATING = 12  # Floating overlays, drawers
+    PILL = 8       # Primary actions standardize to 8px control radius
 
 
 class SpacingToken:
     XS = 4
     SM = 8    # Control-to-control, icon-to-text
-    MD = 16
-    LG = 24   # Section-to-section, surface padding
-    XL = 32
+    MD = 12   # Dense Studio 8/10 section rhythm
+    LG = 16
+    XL = 24
 
 
 class SizeToken:
@@ -71,8 +71,11 @@ class SizeToken:
 
 
 class TypographyToken:
-    FONT_FAMILY = '"Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif'
+    FONT_FAMILY = '"Segoe UI Variable Text", "Segoe UI", "Inter", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif'
+    FONT_DISPLAY = '"Segoe UI Variable Display", "Segoe UI", "Inter", sans-serif'
+    FONT_MONO = '"Cascadia Mono", "JetBrains Mono", "Consolas", monospace'
     CAPTION = 11
+    MONO = 12
     BODY = 13
     SECTION_TITLE = 13   # Semi-bold, title case
     PAGE_TITLE = 20

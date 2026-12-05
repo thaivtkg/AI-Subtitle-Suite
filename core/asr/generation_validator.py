@@ -93,9 +93,54 @@ class SubtitleGenerationValidator:
         r"|(?:[あいうえおぁぃぅぇぉんっはふほ][あいうえおぁぃぅぇぉんっー]?))*$"
     )
     _ECHO_STRIP_RE = re.compile(r"[\s、。,.!?！？・…「」『』()（）\[\]\-_:;\"'~～]+")
+    _MOAN_SPLIT_RE = re.compile(r"[\s、。,.!?！？・…「」『』()（）\[\]\-_:;\"'~～〜♥♡♪♫]+")
+    _MOAN_PURE_KANA_RE = re.compile(r"^[あぁいぃうぅえぇおぉんっはふほひー]+$")
+    MOAN_WHITELIST_PHRASES = frozenset(
+        {
+            "はい",
+            "いい",
+            "いいえ",
+            "おい",
+            "あい",
+            "いえ",
+            "うえ",
+            "おう",
+            "はは",
+            "うん",
+            "ううん",
+            "あう",
+            "いう",
+            "おおい",
+            "あおい",
+        }
+    )
     _JA_CLAUSE_GRAMMAR_RE = re.compile(
         r"(?:ている|てい|ます|です|ない|した|する|くる|から|けど|って|まで|だよ|なの|のか|だった|たい|れる|られる)"
     )
+
+    @staticmethod
+    def _katakana_to_hiragana(text: str) -> str:
+        return "".join(
+            chr(ord(ch) - 0x60) if "\u30a1" <= ch <= "\u30f6" else ch
+            for ch in text
+        )
+
+    @classmethod
+    def is_pure_moan_or_breath(cls, text: str) -> bool:
+        """Nhận diện đoạn chỉ gồm thán từ rên/thở tiếng Nhật (Hiragana & Katakana), bảo vệ từ thật qua whitelist."""
+        raw = str(text or "").strip()
+        if not raw:
+            return False
+        hira = cls._katakana_to_hiragana(raw)
+        tokens = [t for t in cls._MOAN_SPLIT_RE.split(hira) if t]
+        if not tokens:
+            return False
+        norm = "".join(tokens)
+        if norm in cls.MOAN_WHITELIST_PHRASES:
+            return False
+        if all(tok in cls.MOAN_WHITELIST_PHRASES for tok in tokens):
+            return False
+        return bool(cls._MOAN_PURE_KANA_RE.match(norm))
 
     @classmethod
     def is_prompt_echo(

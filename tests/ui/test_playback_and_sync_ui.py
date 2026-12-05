@@ -667,10 +667,14 @@ class TestPlaybackSyncFixes(unittest.TestCase):
             self.assertIn('00:12 / 01:00', player.lbl_time.text())
             self.assertIn('[Sub #2: 6.0s]', player.lbl_time.text())
             self.assertIn(Theme.CYAN, player.lbl_time.styleSheet())
+            min_w_with_sub = player.minimumSizeHint().width()
             player._current_playback_sub = None
             player.update_time_label(7000)
             self.assertEqual(player.lbl_time.text(), '00:07 / 01:00')
             self.assertEqual(player.lbl_time.styleSheet(), '')
+            min_w_without_sub = player.minimumSizeHint().width()
+            # Toggling subtitle info must never grow/shrink VideoPlayer minimum width (prevents Workspace splitter jump)
+            self.assertEqual(min_w_with_sub, min_w_without_sub)
         finally:
             player.close()
             player.deleteLater()
@@ -1508,9 +1512,19 @@ from ui.toast import Toast
 from ui.theme import Theme
 
 def test_toast_warning_and_helpers(qapp):
+    from PySide6.QtCore import Qt
+
     parent = QWidget()
     toast = Toast(parent, 'Cảnh báo thử nghiệm', type='warning', duration=2000)
     assert toast.container is not None
+    # Toast must NOT float globally on top of other applications
+    assert not bool(toast.windowFlags() & Qt.WindowStaysOnTopHint)
+    toast.show()
+    assert toast.isVisible() is True
+    # Switching away from app (Alt-Tab / inactive state) must immediately dismiss the toast
+    toast._on_application_state_changed(Qt.ApplicationInactive)
+    assert toast.isVisible() is False
+
     Toast.show_warning(parent, 'Warning test message', duration_ms=1000)
     Toast.show_toast(parent, 'Info toast message', duration_ms=1000)
     Toast.show_success(parent, 'Success message', duration_ms=1000)

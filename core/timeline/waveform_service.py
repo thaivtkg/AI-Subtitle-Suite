@@ -20,6 +20,56 @@ class WaveformService:
         return hashlib.md5(unique_string.encode()).hexdigest()
 
     @staticmethod
+    def _get_pcm_cache_path(fingerprint: str) -> Path:
+        cache_dir = RuntimePaths.get_user_data_dir() / "cache" / "waveforms"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return cache_dir / f"{fingerprint}_pcm8k.npy"
+
+    @staticmethod
+    def _extract_raw_pcm_8k(video_path: str) -> np.ndarray:
+        ffmpeg_exe = RuntimePaths.get_ffmpeg_exe()
+        cmd = [
+            ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", video_path,
+            "-vn", "-acodec", "pcm_s16le",
+            "-ar", str(WaveformService.SAMPLE_RATE),
+            "-ac", "1", "-f", "s16le", "-",
+        ]
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+        raw_audio, _ = process.communicate()
+        if not raw_audio:
+            return np.zeros(0, dtype=np.int16)
+        usable = len(raw_audio) - (len(raw_audio) % 2)
+        if usable <= 0:
+            return np.zeros(0, dtype=np.int16)
+        return np.frombuffer(raw_audio[:usable], dtype=np.int16).copy()
+
+    @staticmethod
+    def load_or_extract_jog_pcm(video_path: str, force_rebuild: bool = False) -> np.ndarray | None:
+        """Trả về mảng PCM 8kHz mono int16 (mmap read-only) cho JogAudioEngine (Alt + kéo)."""
+        try:
+            fingerprint = WaveformService.get_source_fingerprint(video_path)
+            pcm_cache = WaveformService._get_pcm_cache_path(fingerprint)
+            if pcm_cache.exists() and not force_rebuild:
+                arr = np.load(str(pcm_cache), mmap_mode="r")
+                return arr if arr.size > 0 else None
+            audio_data = WaveformService._extract_raw_pcm_8k(video_path)
+            if audio_data.size == 0:
+                return None
+            tmp_cache = pcm_cache.with_suffix(".tmp.npy")
+            np.save(str(tmp_cache), audio_data)
+            os.replace(str(tmp_cache), str(pcm_cache))
+            return np.load(str(pcm_cache), mmap_mode="r")
+        except Exception:
+            return None
+
+    @staticmethod
     def generate_waveform_peaks(video_path: str, force_rebuild=False) -> np.ndarray:
         """
         Trích xuất PCM qua FFmpeg stdout -> Chuyển đổi thành mảng Min/Max Normalized.
@@ -38,28 +88,23 @@ class WaveformService:
             except Exception as e:
                 print(f"[Waveform] Cache lỗi ({e}), đang tiến hành tạo lại...")
 
-        ffmpeg_exe = RuntimePaths.get_ffmpeg_exe()
-        
-        # Trích xuất âm thanh, ép về 16-bit Mono 8000Hz và đẩy thẳng ra Stdout (Không lưu file rác)
-        cmd = [
-            ffmpeg_exe, "-y", "-i", video_path,
-            "-vn", "-acodec", "pcm_s16le",
-            "-ar", str(WaveformService.SAMPLE_RATE),
-            "-ac", "1", "-f", "s16le", "-"
-        ]
-
         print("[Waveform] Đang trích xuất và tính toán biên độ âm thanh...")
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        raw_audio, _ = process.communicate()
+        audio_data = WaveformService._extract_raw_pcm_8k(video_path)
 
-        if not raw_audio or len(raw_audio) == 0:
+        if audio_data.size == 0:
             # Fallback an toàn cho video câm (không có audio track) hoặc rỗng
             dummy_peaks = np.zeros((100, 2), dtype=np.float32)
             np.save(str(cache_file), dummy_peaks)
             return dummy_peaks
 
-        # Đọc luồng byte thẳng vào mảng Numpy RAM
-        audio_data = np.frombuffer(raw_audio, dtype=np.int16)
+        # Lưu kèm cache PCM 8kHz để JogAudioEngine (Alt + kéo) dùng tức thì mà không cần chạy FFmpeg lần 2
+        try:
+            pcm_cache = WaveformService._get_pcm_cache_path(fingerprint)
+            tmp_pcm = pcm_cache.with_suffix(".tmp.npy")
+            np.save(str(tmp_pcm), audio_data)
+            os.replace(str(tmp_pcm), str(pcm_cache))
+        except Exception:
+            pass
 
         # Tính toán Chunk (Số mẫu trên mỗi 10ms)
         samples_per_chunk = int(WaveformService.SAMPLE_RATE * (WaveformService.CHUNK_MS / 1000.0))

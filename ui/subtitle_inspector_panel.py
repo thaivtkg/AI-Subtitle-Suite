@@ -1,11 +1,110 @@
+import copy
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QCheckBox,
     QSpinBox, QDoubleSpinBox, QComboBox, QPushButton, QColorDialog,
-    QFontComboBox, QGroupBox,
+    QGroupBox, QLabel, QHBoxLayout,
 )
 from PySide6.QtCore import QSignalBlocker, Signal, Qt, Slot
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont, QFontDatabase
 from ui.theme import Theme
+
+_CURATED_VI_FONTS = (
+    "Segoe UI", "Be Vietnam Pro", "Inter", "Roboto", "Noto Sans", "Arial",
+    "Open Sans", "Montserrat", "Plus Jakarta Sans", "Lexend", "Nunito",
+    "Tahoma", "Calibri", "Verdana", "Times New Roman", "Cambria", "Georgia",
+    "Trebuchet MS", "Barlow", "Work Sans", "Merriweather", "Source Sans 3",
+    "Source Sans Pro", "DejaVu Sans",
+)
+
+_VI_PACK_PREFIXES = (
+    "utm ", "uvn ", "svn-", "svn ", "iciel", "dfvn", "vni-", "sfu ",
+    "fz ", "hp001", "hl ",
+)
+
+
+def get_vietnamese_prioritized_fonts() -> list[str]:
+    """Return installed fonts ordered with Vietnamese subtitle fonts first."""
+    all_families = list(QFontDatabase.families())
+    if not all_families:
+        return ["Segoe UI", "Arial", "Tahoma", "Noto Sans JP"]
+
+    vi_supported = set(QFontDatabase.families(QFontDatabase.WritingSystem.Vietnamese))
+    lower_to_actual = {fam.lower(): fam for fam in all_families}
+
+    ordered: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _add(fam: str):
+        key = fam.lower()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            ordered.append(fam)
+
+    for preferred in _CURATED_VI_FONTS:
+        actual = lower_to_actual.get(preferred.lower())
+        if actual:
+            _add(actual)
+
+    pack_fonts = sorted(
+        (
+            fam for fam in all_families
+            if fam.lower() not in seen_lower and fam.lower().startswith(_VI_PACK_PREFIXES)
+        ),
+        key=str.casefold,
+    )
+    for fam in pack_fonts:
+        _add(fam)
+
+    remaining_vi = sorted(
+        (fam for fam in vi_supported if fam.lower() not in seen_lower),
+        key=str.casefold,
+    )
+    for fam in remaining_vi:
+        _add(fam)
+
+    remaining_other = sorted(
+        (fam for fam in all_families if fam.lower() not in seen_lower),
+        key=str.casefold,
+    )
+    for fam in remaining_other:
+        _add(fam)
+
+    return ordered
+
+
+class VietnameseFontComboBox(QComboBox):
+    """QComboBox drop-in replacement for QFontComboBox prioritizing Vietnamese fonts."""
+
+    currentFontChanged = Signal(QFont)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setEditable(False)
+        for fam in get_vietnamese_prioritized_fonts():
+            idx = self.count()
+            self.addItem(fam, fam)
+            self.setItemData(idx, QFont(fam, 10), Qt.ItemDataRole.FontRole)
+        self.view().setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.view().setMinimumWidth(260)
+        default_idx = self.findText("Segoe UI", Qt.MatchFlag.MatchFixedString)
+        if default_idx >= 0:
+            self.setCurrentIndex(default_idx)
+        self.currentIndexChanged.connect(lambda _idx: self.currentFontChanged.emit(self.currentFont()))
+
+    def currentFont(self) -> QFont:
+        return QFont(self.currentText() or "Segoe UI")
+
+    def setCurrentFont(self, font_or_family) -> None:
+        family = font_or_family.family() if isinstance(font_or_family, QFont) else str(font_or_family or "")
+        family = family.strip()
+        if not family:
+            return
+        idx = self.findText(family, Qt.MatchFlag.MatchFixedString)
+        if idx < 0:
+            idx = self.count()
+            self.addItem(family, family)
+            self.setItemData(idx, QFont(family, 10), Qt.ItemDataRole.FontRole)
+        self.setCurrentIndex(idx)
 
 
 class SubtitleInspectorPanel(QWidget):
@@ -13,11 +112,14 @@ class SubtitleInspectorPanel(QWidget):
 
     style_changed = Signal(dict)
     preview_toggled = Signal(bool)
+    preset_changed = Signal(str)
+    presets_configured = Signal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.text_color = QColor(255, 255, 255)
         self.outline_color = QColor(0, 0, 0)
+        self.custom_presets: dict = {}
         self._setup_ui()
         self._connect_signals()
 
@@ -30,11 +132,42 @@ class SubtitleInspectorPanel(QWidget):
         self.chk_preview.setChecked(True)
         layout.addWidget(self.chk_preview)
 
+        preset_group = QGroupBox("🎯 Tùy biến câu đang chọn")
+        preset_layout = QVBoxLayout(preset_group)
+        preset_layout.setSpacing(6)
+        preset_form = QFormLayout()
+        preset_form.setSpacing(8)
+        self.cmb_preset = QComboBox()
+        self.cmb_preset.setObjectName("cmb_segment_style_preset")
+        self.cmb_preset.addItem("Normal (Mặc định)", "normal")
+        self.cmb_preset.addItem("⚡ Loud (Nhấn mạnh)", "loud")
+        self.cmb_preset.addItem("🤫 Whisper (Thì thầm)", "whisper")
+        self.cmb_preset.addItem("🎨 Custom (Tùy chỉnh)", "custom")
+        self.cmb_preset.currentIndexChanged.connect(
+            lambda _idx: self.preset_changed.emit(self.cmb_preset.currentData() or "normal")
+        )
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        preset_row.addWidget(self.cmb_preset, stretch=1)
+        self.btn_config_presets = QPushButton("⚙️ Cấu hình...")
+        self.btn_config_presets.setObjectName("btn_config_style_presets")
+        self.btn_config_presets.setCursor(Qt.PointingHandCursor)
+        self.btn_config_presets.clicked.connect(self._open_preset_config_dialog)
+        preset_row.addWidget(self.btn_config_presets)
+        preset_form.addRow("Preset câu đang chọn:", preset_row)
+        preset_layout.addLayout(preset_form)
+        self.lbl_preset_hint = QLabel()
+        self.lbl_preset_hint.setWordWrap(True)
+        self.lbl_preset_hint.setStyleSheet(f"color: {Theme.TEXT_MUTED}; font-size: 11px; border: none;")
+        preset_layout.addWidget(self.lbl_preset_hint)
+        self.update_preset_hints(self.custom_presets)
+        layout.addWidget(preset_group)
+
         style_group = QGroupBox("🌐 Style mặc định toàn dự án (Base Style)")
         form_layout = QFormLayout(style_group)
         form_layout.setSpacing(10)
 
-        self.cmb_font = QFontComboBox()
+        self.cmb_font = VietnameseFontComboBox()
         self.cmb_font.setEditable(False)
         form_layout.addRow("Font chữ cơ sở:", self.cmb_font)
 
@@ -240,6 +373,50 @@ class SubtitleInspectorPanel(QWidget):
         if "position_edit_mode" in style:
             self.chk_position_edit.setChecked(bool(style["position_edit_mode"]))
         del blockers
+
+    def set_current_preset(self, preset: str):
+        """Đồng bộ hiển thị preset của câu đang chọn."""
+        preset_clean = (preset or "normal").lower().strip()
+        idx = self.cmb_preset.findData(preset_clean)
+        blocker = QSignalBlocker(self.cmb_preset)
+        self.cmb_preset.setCurrentIndex(max(0, idx))
+        del blocker
+
+    def _open_preset_config_dialog(self):
+        from ui.dialogs.preset_config_dialog import PresetConfigDialog
+
+        dlg = PresetConfigDialog(current_presets=self.custom_presets, parent=self)
+        if dlg.exec():
+            updated = dlg.get_presets()
+            self.update_preset_hints(updated)
+            self.presets_configured.emit(copy.deepcopy(updated))
+
+    def update_preset_hints(self, custom_presets: dict | None = None):
+        from core.subtitle.style_preset_resolver import StylePresetResolver
+
+        self.custom_presets = copy.deepcopy(custom_presets or {})
+        defaults = StylePresetResolver.get_default_presets()
+
+        def _fmt(key: str, icon_label: str) -> str:
+            cfg = {**defaults[key], **(self.custom_presets.get(key) or {})}
+            scale = float(cfg.get("scale", 1.0))
+            delta_pct = int(round((scale - 1.0) * 100))
+            scale_str = f"Phóng to +{delta_pct}%" if delta_pct >= 0 else f"Thu nhỏ {delta_pct}%"
+            parts = [scale_str]
+            if cfg.get("bold"):
+                parts.append("In đậm")
+            if cfg.get("italic"):
+                parts.append("In nghiêng")
+            parts.append(f"Màu {str(cfg.get('font_color', '#FFFFFF')).upper()}")
+            return f"• {icon_label}: " + ", ".join(parts)
+
+        self.lbl_preset_hint.setText(
+            _fmt("loud", "⚡ Loud")
+            + "\n"
+            + _fmt("whisper", "🤫 Whisper")
+            + "\n"
+            + _fmt("custom", "🎨 Custom")
+        )
 
     def emit_current_style(self):
         """Emit the current style snapshot after the panel is connected."""

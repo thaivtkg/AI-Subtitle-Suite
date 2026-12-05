@@ -40,6 +40,12 @@ def _cleanup_stray_test_dirs(include_basetemp: bool = False):
     magic_dir = repo_root / "MagicMock"
     if magic_dir.exists():
         shutil.rmtree(magic_dir, ignore_errors=True)
+    for screenshot_path in {repo_root / "stuck_screenshot.png", Path.cwd() / "stuck_screenshot.png"}:
+        if screenshot_path.is_file():
+            try:
+                screenshot_path.unlink()
+            except OSError:
+                pass
     if include_basetemp:
         temp_dir = repo_root / ".pytest_temp"
         if temp_dir.exists():

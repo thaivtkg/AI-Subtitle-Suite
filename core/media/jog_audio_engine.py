@@ -21,30 +21,66 @@ class JogAudioEngine(QObject):
         self.pcm_data: Optional[np.ndarray] = None
         self.is_playing: bool = False
         self._sink = None
+        self._current_device_id: bytes = b""
+        self._media_devices = None
         self._buffer: Optional[QBuffer] = None
         self._qbyte_array: Optional[QByteArray] = None
         self._init_audio_sink()
 
+    def _build_audio_format(self):
+        from PySide6.QtMultimedia import QAudioFormat
+        fmt = QAudioFormat()
+        fmt.setSampleRate(self.sample_rate)
+        fmt.setChannelCount(1)
+        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        return fmt
+
     def _init_audio_sink(self):
         """Khởi tạo QAudioSink từ PySide6.QtMultimedia nếu có thiết bị âm thanh."""
         try:
-            from PySide6.QtMultimedia import QAudioSink, QAudioFormat, QMediaDevices
-            fmt = QAudioFormat()
-            fmt.setSampleRate(self.sample_rate)
-            fmt.setChannelCount(1)
-            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            from PySide6.QtMultimedia import QAudioSink, QMediaDevices
+            fmt = self._build_audio_format()
             if not fmt.isValid():
                 self._sink = None
                 return
 
+            if self._media_devices is None:
+                self._media_devices = QMediaDevices(self)
+                self._media_devices.audioOutputsChanged.connect(self._sync_default_audio_device)
+
             default_device = QMediaDevices.defaultAudioOutput()
             if default_device and not default_device.isNull():
                 self._sink = QAudioSink(default_device, fmt, self)
+                self._current_device_id = bytes(default_device.id())
             else:
                 self._sink = QAudioSink(fmt, self)
+                self._current_device_id = b""
         except Exception:
             # Fallback trên môi trường CI / máy ảo không có soundcard phần cứng
             self._sink = None
+
+    def _sync_default_audio_device(self) -> bool:
+        """Tự động chuyển QAudioSink sang thiết bị âm thanh mặc định mới (vd: vừa đeo tai nghe)."""
+        try:
+            from PySide6.QtMultimedia import QAudioSink, QMediaDevices
+            default_device = QMediaDevices.defaultAudioOutput()
+            if default_device is None or default_device.isNull():
+                return False
+            new_id = bytes(default_device.id())
+            if self._sink is not None and new_id == self._current_device_id:
+                return False
+            fmt = self._build_audio_format()
+            if not fmt.isValid():
+                return False
+            old_sink = self._sink
+            self.stop()
+            if old_sink is not None and hasattr(old_sink, "deleteLater"):
+                old_sink.deleteLater()
+            self._sink = QAudioSink(default_device, fmt, self)
+            self._current_device_id = new_id
+            return True
+        except Exception:
+            return False
 
     def load_pcm_data(self, pcm_array: Optional[np.ndarray], sample_rate: int = DEFAULT_SAMPLE_RATE):
         """Nạp dữ liệu PCM 1D int16 vào RAM để trích xuất vi mô O(1)."""
@@ -69,7 +105,13 @@ class JogAudioEngine(QObject):
             if end_idx <= start_idx:
                 return b""
 
-            slice_array = self.pcm_data[start_idx:end_idx]
+            slice_array = np.array(self.pcm_data[start_idx:end_idx], dtype=np.int16, copy=True)
+            # Short 4ms edge ramp prevents audible clicks when retriggering micro-scrub slices.
+            fade_samples = min(int(self.sample_rate * 0.004), len(slice_array) // 4)
+            if fade_samples > 1:
+                ramp = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
+                slice_array[:fade_samples] = np.round(slice_array[:fade_samples] * ramp).astype(np.int16)
+                slice_array[-fade_samples:] = np.round(slice_array[-fade_samples:] * ramp[::-1]).astype(np.int16)
             return slice_array.tobytes()
         except Exception:
             # AC-05 / Legacy Codec Fallback: Bỏ qua im lặng nếu có lỗi bounds / PTS

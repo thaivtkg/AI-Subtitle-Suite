@@ -1,6 +1,6 @@
 import sys
 from PySide6.QtCore import Qt, QTimer, QRectF, QObject, QEvent, QPoint
-from PySide6.QtGui import QPainter, QColor, QLinearGradient, QPen
+from PySide6.QtGui import QCursor, QPainter, QColor, QLinearGradient, QPen
 from PySide6.QtWidgets import QWidget, QTabBar, QListWidget, QListView
 
 
@@ -50,11 +50,15 @@ class LiquidOverlayWidget(QWidget):
         if hasattr(self.target, "horizontalScrollBar") and self.target.horizontalScrollBar():
             self.target.horizontalScrollBar().valueChanged.connect(self._sync_geometry)
 
-        # Hook selection change để cập nhật tức thì khi chuyển mục
+        # Hook selection change để cập nhật tức thì khi chuyển mục hoặc bỏ chọn
         if hasattr(self.target, "currentItemChanged") and hasattr(self.target.currentItemChanged, "connect"):
             self.target.currentItemChanged.connect(lambda _c, _p: self._sync_active_target())
-        if hasattr(self.target, "selectionModel") and self.target.selectionModel() and hasattr(self.target.selectionModel().currentChanged, "connect"):
-            self.target.selectionModel().currentChanged.connect(lambda _c, _p: self._sync_active_target())
+        sel_model = self.target.selectionModel() if hasattr(self.target, "selectionModel") else None
+        if sel_model is not None:
+            if hasattr(sel_model.currentChanged, "connect"):
+                sel_model.currentChanged.connect(lambda _c, _p: self._sync_active_target())
+            if hasattr(sel_model.selectionChanged, "connect"):
+                sel_model.selectionChanged.connect(lambda _s, _d: self._sync_active_target())
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._update_physics)
@@ -63,26 +67,83 @@ class LiquidOverlayWidget(QWidget):
         self._sync_geometry()
         self.raise_()
 
+    def moveEvent(self, event):
+        # QAbstractScrollArea.scrollContentsBy() shifts viewport children by (dx, dy); pin overlay to (0, 0).
+        if self.x() != 0 or self.y() != 0:
+            self.move(0, 0)
+        super().moveEvent(event)
+
     def _sync_geometry(self):
         if getattr(self, "_in_sync", False) or not self.target or not self.parent():
             return
         self._in_sync = True
         try:
             pw, ph = self.parent().width(), self.parent().height()
-            if self.width() != pw or self.height() != ph:
+            if self.x() != 0 or self.y() != 0 or self.width() != pw or self.height() != ph:
                 self.setGeometry(0, 0, pw, ph)
             vp_w = float(pw)
             default_w = float(max(20, vp_w - 8))
             if not (hasattr(self.target, "currentItem") and self.target.currentItem()):
                 self._blob_w = default_w
                 self._blob_x = 4.0
-            self._sync_active_target()
+            self._sync_active_target(snap=True)
+            self._sync_hover_from_cursor(snap=True)
             self.raise_()
             self.update()
         finally:
             self._in_sync = False
 
-    def _sync_active_target(self):
+    def _clear_hover(self):
+        had_hover = self._hover_y >= 0 or self._hover_target_y >= 0 or self._hover_alpha > 0
+        self._hover_target_y = -100.0
+        self._hover_y = -100.0
+        self._hover_alpha = 0.0
+        if had_hover:
+            self.update()
+
+    def _sync_hover_at_pos(self, pos: QPoint, *, snap: bool = False):
+        if not self.target:
+            return
+        if isinstance(self.target, QTabBar):
+            idx = self.target.tabAt(pos)
+            if idx >= 0:
+                rect = self.target.tabRect(idx)
+                self._hover_target_y = float(rect.center().x())
+                self._hover_h = float(rect.width())
+                if snap or self._hover_y < -50 or self._hover_alpha <= 2.0:
+                    self._hover_y = self._hover_target_y
+            else:
+                self._clear_hover()
+        else:
+            # QListWidget/QListView hover is rendered natively by QSS :hover:!selected (no duplicate/lagging pill).
+            self._clear_hover()
+
+    def _sync_hover_from_cursor(self, *, snap: bool = False):
+        if not self.target or not self.isVisible():
+            return
+        host = self.target.viewport() if hasattr(self.target, "viewport") and self.target.viewport() else self.target
+        if not host.isVisible():
+            self._clear_hover()
+            return
+        local_pos = host.mapFromGlobal(QCursor.pos())
+        if host.rect().contains(local_pos):
+            self._sync_hover_at_pos(local_pos, snap=snap)
+        else:
+            self._clear_hover()
+
+    def _clear_active_blob(self, *, clear_hover: bool = False):
+        had_visible = self._blob_y >= 0 or self._target_y >= 0 or (clear_hover and (self._hover_y >= 0 or self._hover_alpha > 0))
+        self._target_y = -100.0
+        self._blob_y = -100.0
+        self._velocity_y = 0.0
+        if clear_hover:
+            self._hover_target_y = -100.0
+            self._hover_y = -100.0
+            self._hover_alpha = 0.0
+        if had_visible:
+            self.update()
+
+    def _sync_active_target(self, *, snap: bool = False):
         if not self.target:
             return
         if isinstance(self.target, QTabBar):
@@ -91,38 +152,69 @@ class LiquidOverlayWidget(QWidget):
                 rect = self.target.tabRect(idx)
                 self._target_y = float(rect.center().x())
                 self._blob_h = float(rect.width())
+                if snap or self._blob_y < -50:
+                    self._blob_y = self._target_y
+                    self._velocity_y = 0.0
+            else:
+                self._clear_active_blob(clear_hover=self.target.count() == 0)
         elif hasattr(self.target, "currentItem"):
-            item = self.target.currentItem()
+            is_empty = hasattr(self.target, "count") and self.target.count() == 0
+            item = None
+            if not is_empty:
+                cand = self.target.currentItem()
+                if cand is not None and cand.isSelected():
+                    item = cand
+                elif hasattr(self.target, "selectedItems"):
+                    selected = self.target.selectedItems()
+                    if selected:
+                        item = selected[0]
             vp_w = float(self.parent().width()) if self.parent() else float(self.width())
-            if item:
+            if item is not None:
                 rect = self.target.visualItemRect(item)
-                if rect.isValid() and rect.height() > 0:
-                    self._target_y = float(rect.center().y())
+                vp_h = self.parent().height() if self.parent() else self.height()
+                if rect.isValid() and rect.height() > 0 and rect.bottom() >= 0 and rect.top() < vp_h:
+                    self._target_y = float(rect.y()) + float(rect.height()) / 2.0
                     self._blob_h = float(rect.height())
                     rect_w = float(rect.width()) if rect.width() > 20 else vp_w
                     self._blob_w = float(max(20, rect_w - 8))
                     self._blob_x = float(rect.x() + 4) if rect.width() > 20 else 4.0
-                    if self._blob_y < -50:
+                    if snap or self._blob_y < -50:
                         self._blob_y = self._target_y
+                        self._velocity_y = 0.0
+                else:
+                    self._clear_active_blob(clear_hover=is_empty)
             else:
                 self._blob_w = float(max(20, vp_w - 8))
                 self._blob_x = 4.0
+                self._clear_active_blob(clear_hover=is_empty)
 
     def _update_physics(self):
         if not self.isVisible() or (self.target is not None and not self.target.isVisible()):
             return
-        if self.parent() and (self.width() != self.parent().width() or self.height() != self.parent().height()):
+        if self.parent() and (
+            self.x() != 0
+            or self.y() != 0
+            or self.width() != self.parent().width()
+            or self.height() != self.parent().height()
+        ):
             self._sync_geometry()
 
         self._sync_active_target()
 
-        # Spring physics cho active selection
+        # Spring physics cho active selection (snap chính xác khi đã hội tụ để không lệch subpixel)
+        settled_snap = False
         if self._target_y >= 0:
-            spring_k = 0.22
-            damping = 0.70
-            force_y = (self._target_y - self._blob_y) * spring_k
-            self._velocity_y = (self._velocity_y + force_y) * damping
-            self._blob_y += self._velocity_y
+            if abs(self._target_y - self._blob_y) <= 0.5 and abs(self._velocity_y) <= 0.1:
+                if self._blob_y != self._target_y or self._velocity_y != 0.0:
+                    self._blob_y = self._target_y
+                    self._velocity_y = 0.0
+                    settled_snap = True
+            else:
+                spring_k = 0.22
+                damping = 0.70
+                force_y = (self._target_y - self._blob_y) * spring_k
+                self._velocity_y = (self._velocity_y + force_y) * damping
+                self._blob_y += self._velocity_y
 
         # Hover physics
         if self._hover_target_y >= 0:
@@ -131,40 +223,28 @@ class LiquidOverlayWidget(QWidget):
         else:
             self._hover_alpha += (0.0 - self._hover_alpha) * 0.22
 
-        if abs(self._velocity_y) > 0.1 or self._hover_alpha > 1 or abs(self._target_y - self._blob_y) > 0.5:
+        if settled_snap or abs(self._velocity_y) > 0.1 or self._hover_alpha > 1 or abs(self._target_y - self._blob_y) > 0.5:
             self.update()
 
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.MouseMove:
+        ev_type = event.type()
+        if ev_type == QEvent.MouseMove:
+            vp = self.target.viewport() if hasattr(self.target, "viewport") else None
+            # For QAbstractScrollArea (QListWidget/QListView), only use viewport coordinates to avoid offset mismatch.
+            if vp is not None and obj is not vp:
+                return False
             pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
-            if isinstance(self.target, QTabBar):
-                idx = self.target.tabAt(pos)
-                if idx >= 0:
-                    rect = self.target.tabRect(idx)
-                    self._hover_target_y = float(rect.center().x())
-                    self._hover_h = float(rect.width())
-                else:
-                    self._hover_target_y = -100.0
-            elif hasattr(self.target, "itemAt"):
-                item = self.target.itemAt(pos)
-                if item and item != self.target.currentItem():
-                    rect = self.target.visualItemRect(item)
-                    self._hover_target_y = float(rect.center().y())
-                    self._hover_h = float(rect.height())
-                    vp_w = float(self.parent().width()) if self.parent() else float(self.width())
-                    rect_w = float(rect.width()) if rect.width() > 20 else vp_w
-                    self._hover_w = float(max(20, rect_w - 8))
-                    self._hover_x = float(rect.x() + 4) if rect.width() > 20 else 4.0
-                else:
-                    self._hover_target_y = -100.0
-        elif event.type() == QEvent.Leave:
-            self._hover_target_y = -100.0
-        elif event.type() in (QEvent.Resize, QEvent.Show):
+            self._sync_hover_at_pos(pos)
+        elif ev_type == QEvent.Leave:
+            self._clear_hover()
+        elif ev_type in (QEvent.Resize, QEvent.Show):
             if not getattr(self, "_in_sync", False):
                 self._sync_geometry()
         return False
 
     def paintEvent(self, event):
+        if self.target is not None and hasattr(self.target, "count") and self.target.count() == 0:
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
@@ -179,30 +259,25 @@ class LiquidOverlayWidget(QWidget):
             if self._blob_y >= 0:
                 blob_rect = QRectF(self._blob_y - self._blob_h / 2.0, 4, self._blob_h, self.height() - 8)
                 grad = QLinearGradient(blob_rect.topLeft(), blob_rect.bottomRight())
-                grad.setColorAt(0.0, QColor(99, 102, 241, 140))
-                grad.setColorAt(1.0, QColor(56, 189, 248, 100))
+                grad.setColorAt(0.0, QColor(56, 189, 248, 70))
+                grad.setColorAt(1.0, QColor(56, 189, 248, 38))
                 painter.setBrush(grad)
-                painter.setPen(QPen(QColor(165, 180, 252, 120), 1.0))
+                painter.setPen(QPen(QColor(56, 189, 248, 125), 1.0))
                 painter.drawRoundedRect(blob_rect, 8, 8)
         else:
-            # QListWidget / QListView vertical
-            # 1. Hover pill
-            if self._hover_alpha > 1 and self._hover_y >= 0:
-                h_w = getattr(self, "_hover_w", self._blob_w)
-                h_x = getattr(self, "_hover_x", self._blob_x)
-                h_rect = QRectF(h_x, self._hover_y - self._hover_h / 2.0 + 1, h_w, self._hover_h - 2)
-                painter.setBrush(QColor(255, 255, 255, int(self._hover_alpha)))
-                painter.setPen(Qt.NoPen)
-                painter.drawRoundedRect(h_rect, 8, 8)
-
-            # 2. Active Liquid Selection Blob
+            # QListWidget / QListView vertical: active selection blob only (hover handled natively by QSS)
             if self._blob_y >= 0:
-                blob_rect = QRectF(self._blob_x, self._blob_y - self._blob_h / 2.0 + 1, self._blob_w, self._blob_h - 2)
+                blob_rect = QRectF(
+                    self._blob_x + 0.5,
+                    self._blob_y - self._blob_h / 2.0 + 2.5,
+                    max(3.0, self._blob_w - 1.0),
+                    max(3.0, self._blob_h - 5.0),
+                )
                 grad = QLinearGradient(blob_rect.topLeft(), blob_rect.bottomRight())
-                grad.setColorAt(0.0, QColor(99, 102, 241, 80))
-                grad.setColorAt(1.0, QColor(56, 189, 248, 50))
+                grad.setColorAt(0.0, QColor(56, 189, 248, 52))
+                grad.setColorAt(1.0, QColor(56, 189, 248, 28))
                 painter.setBrush(grad)
-                painter.setPen(QPen(QColor(165, 180, 252, 100), 1.0))
+                painter.setPen(QPen(QColor(56, 189, 248, 110), 1.0))
                 painter.drawRoundedRect(blob_rect, 8, 8)
 
 

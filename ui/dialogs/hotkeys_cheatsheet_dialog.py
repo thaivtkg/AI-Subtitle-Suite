@@ -71,12 +71,12 @@ class HotkeysCheatsheetDialog(QDialog):
         # Container Card chính
         card = QFrame()
         card.setObjectName("HotkeysCard")
-        card.setStyleSheet("""
-            QFrame#HotkeysCard {
-                background-color: #131824;
-                border: 1.5px solid rgba(255, 255, 255, 0.12);
-                border-radius: 16px;
-            }
+        card.setStyleSheet(f"""
+            QFrame#HotkeysCard {{
+                background-color: {Theme.SURFACE};
+                border: 1px solid {Theme.BORDER_MUTED};
+                border-radius: 12px;
+            }}
         """)
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(0, 0, 0, 0)
@@ -86,12 +86,14 @@ class HotkeysCheatsheetDialog(QDialog):
         header = QFrame()
         header.setObjectName("HotkeysHeader")
         header.setFixedHeight(48)
-        header.setStyleSheet("""
-            QFrame#HotkeysHeader {
-                background-color: transparent;
+        header.setStyleSheet(f"""
+            QFrame#HotkeysHeader {{
+                background-color: {Theme.SURFACE_ELEVATED};
                 border: none;
-                border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-            }
+                border-top-left-radius: 11px;
+                border-top-right-radius: 11px;
+                border-bottom: 1px solid {Theme.BORDER};
+            }}
         """)
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(20, 0, 16, 0)
@@ -109,22 +111,22 @@ class HotkeysCheatsheetDialog(QDialog):
         btn_close.setFixedSize(30, 26)
         btn_close.setCursor(Qt.PointingHandCursor)
         # padding: 0px loại bỏ triệt để xung đột với stylesheet toàn cục
-        btn_close.setStyleSheet("""
-            QPushButton {
+        btn_close.setStyleSheet(f"""
+            QPushButton {{
                 background-color: rgba(255, 255, 255, 0.06);
-                color: #94A3B8;
+                color: {Theme.TEXT_SECONDARY};
                 border: 1px solid rgba(255, 255, 255, 0.12);
                 border-radius: 6px;
                 font-weight: bold;
                 font-size: 13px;
                 padding: 0px;
                 min-height: 0px;
-            }
-            QPushButton:hover {
-                background-color: #EF4444;
+            }}
+            QPushButton:hover {{
+                background-color: {Theme.DANGER};
                 color: #FFFFFF;
-                border-color: #EF4444;
-            }
+                border-color: {Theme.DANGER};
+            }}
         """)
         btn_close.clicked.connect(self.close)
         header_layout.addWidget(btn_close)
@@ -146,14 +148,21 @@ class HotkeysCheatsheetDialog(QDialog):
         content_widget = QWidget()
         content_widget.setStyleSheet("background: transparent; border: none;")
         content_layout = QVBoxLayout(content_widget)
-        content_layout.setContentsMargins(22, 10, 22, 12)
+        content_layout.setContentsMargins(16, 10, 16, 12)
         content_layout.setSpacing(7)
 
         # --- NHÓM 1: BIÊN TẬP & PHỤ ĐỀ ---
         content_layout.addWidget(self._create_group_header("✦ BIÊN TẬP & PHỤ ĐỀ (TIMELINE & SUBTITLE)"))
+        content_layout.addWidget(self._create_hotkey_row(["Insert"], "Tạo câu Timing thủ công tại kim thời gian / khoảng đang chọn"))
+        content_layout.addWidget(self._create_hotkey_row(["["], "Ghim mốc bắt đầu khi phát video (Mark In)"))
+        content_layout.addWidget(self._create_hotkey_row(["]"], "Chốt mốc kết thúc & tạo câu Timing ngay (Mark Out)"))
+        content_layout.addWidget(self._create_hotkey_row(["Shift", "Kéo Waveform"], "Quét chọn khoảng trên Waveform để tạo Timing / Gen Sub"))
+        content_layout.addWidget(self._create_hotkey_row(["Enter"], "Tạo Timing ngay sau khi nhập Start / End ở thanh Timeline"))
         content_layout.addWidget(self._create_hotkey_row(["Ctrl", "M"], "Gộp các phân đoạn đã chọn (Merge)"))
         content_layout.addWidget(self._create_hotkey_row(["Ctrl", "Shift", "S"], "Tách phân đoạn tại vị trí hiện tại (Split)"))
         content_layout.addWidget(self._create_hotkey_row(["Ctrl", "K"], "Cắt phân đoạn tại con trỏ phát (Split at Playhead)"))
+        content_layout.addWidget(self._create_hotkey_row(["Ctrl", "Shift", "J"], "Dịch dây chuyền câu đang chọn & các câu sau tới Kim (Ripple → Kim)"))
+        content_layout.addWidget(self._create_hotkey_row(["Ctrl", "Shift", "T"], "Mở hộp thoại Đồng bộ Timing (Shift / 2-Point FPS / Snap Sóng âm)"))
         content_layout.addWidget(self._create_hotkey_row(["Delete"], "Xóa câu / xóa hàng loạt câu đang chọn (Editor & Timeline)"))
         content_layout.addWidget(self._create_hotkey_row(["Ctrl", "Z"], "Hoàn tác thao tác trước đó (Undo)"))
         content_layout.addWidget(self._create_hotkey_row(["Ctrl", "Y"], "Làm lại thao tác vừa hoàn tác (Redo)"))
@@ -175,6 +184,8 @@ class HotkeysCheatsheetDialog(QDialog):
         content_layout.addWidget(self._create_hotkey_row(["Ctrl", "O"], "Mở thư mục dự án (.ai-subtitle)"))
         content_layout.addWidget(self._create_hotkey_row(["Ctrl", "S"], "Lưu dự án hiện tại (Save Project)"))
         content_layout.addWidget(self._create_hotkey_row(["Ctrl", "Shift", "E"], "Xuất file phụ đề SRT (Export)"))
+        content_layout.addWidget(self._create_hotkey_row(["Ctrl", "Shift", "R"], "Tải lại cửa sổ tại chỗ — không thoát app (Reload Window)"))
+        content_layout.addWidget(self._create_hotkey_row(["Ctrl", "Shift", "Alt", "R"], "Khởi động lại tiến trình ứng dụng (Hard Restart)"))
         content_layout.addWidget(self._create_hotkey_row(["F1"], "Bật / Tắt Bảng tra cứu phím tắt này"))
 
         content_layout.addStretch()
@@ -216,7 +227,7 @@ class HotkeysCheatsheetDialog(QDialog):
         row_layout.setSpacing(12)
 
         keys_container = QWidget()
-        keys_container.setFixedWidth(190)
+        keys_container.setFixedWidth(168)
         keys_layout = QHBoxLayout(keys_container)
         keys_layout.setContentsMargins(0, 0, 0, 0)
         keys_layout.setSpacing(4)
@@ -231,6 +242,7 @@ class HotkeysCheatsheetDialog(QDialog):
         row_layout.addWidget(keys_container)
 
         lbl_desc = QLabel(description)
+        lbl_desc.setWordWrap(True)
         lbl_desc.setStyleSheet(f"background: transparent; color: {Theme.TEXT_PRIMARY}; font-size: 12px; font-weight: 500; border: none;")
         row_layout.addWidget(lbl_desc, stretch=1)
 

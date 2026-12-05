@@ -3,9 +3,10 @@ from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
     QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog, QMessageBox, QInputDialog
 )
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QSize, Qt, QThread, Signal
 from core.project.model_manager import ModelManager, ModelStorageError
 from ui.theme import Theme
+from ui.widgets.icons import get_icon
 
 # Worker chạy ẩn để không làm đơ giao diện khi tải
 class DownloadWorker(QThread):
@@ -25,15 +26,15 @@ class DownloadWorker(QThread):
 class ModelManagerDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("📦 Quản lý Mô hình AI (Model Manager)")
+        self.setWindowTitle("Quản lý Mô hình AI (Model Manager)")
         self.resize(750, 450)
         
         self.setStyleSheet(f"""
             QDialog {{ background-color: {Theme.BG_APP}; }}
             QLabel {{ color: {Theme.TEXT_PRIMARY}; }}
-            QTableWidget {{ background-color: {Theme.SURFACE}; color: {Theme.TEXT_PRIMARY}; border: 1px solid {Theme.BORDER}; border-radius: 6px; }}
+            QTableWidget {{ background-color: {Theme.SURFACE}; color: {Theme.TEXT_PRIMARY}; border: 1px solid {Theme.BORDER}; border-radius: 8px; }}
             QHeaderView::section {{ background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_SECONDARY}; padding: 6px; border: 1px solid {Theme.BORDER}; font-weight: bold; }}
-            QPushButton {{ background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_PRIMARY}; border: 1px solid {Theme.BORDER}; border-radius: 6px; padding: 6px 12px; font-weight: bold; }}
+            QPushButton {{ background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_PRIMARY}; border: 1px solid {Theme.BORDER_MUTED}; border-radius: 6px; padding: 6px 12px; font-weight: bold; }}
             QPushButton:hover {{ background-color: {Theme.SURFACE_SOFT}; border: 1px solid {Theme.CYAN}; }}
             QPushButton:disabled {{ background-color: transparent; color: {Theme.TEXT_MUTED}; border: none; }}
         """)
@@ -42,11 +43,11 @@ class ModelManagerDialog(QDialog):
         layout.setSpacing(12)
         
         lbl_title = QLabel("Kho Lưu Trữ Mô Hình (Model Storage)")
-        lbl_title.setStyleSheet("font-size: 18px; font-weight: bold; color: #FFFFFF;")
+        lbl_title.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {Theme.TEXT_PRIMARY};")
         layout.addWidget(lbl_title)
         
         lbl_desc = QLabel("Quản lý vòng đời AI: Tải xuống trực tuyến, Nhập Offline (USB), Xóa mô hình cũ.")
-        lbl_desc.setStyleSheet(f"color: {Theme.TEXT_MUTED}; font-size: 13px;")
+        lbl_desc.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; font-size: 13px;")
         layout.addWidget(lbl_desc)
         
         self.table = QTableWidget()
@@ -63,8 +64,10 @@ class ModelManagerDialog(QDialog):
         layout.addWidget(self.table)
         
         btn_layout = QHBoxLayout()
-        self.btn_import = QPushButton("📥 Import Model Offline...")
-        self.btn_import.setStyleSheet(f"QPushButton {{ background-color: {Theme.PRIMARY_PURPLE}; color: white; border: none; }} QPushButton:hover {{ background-color: #9D85FF; }}")
+        self.btn_import = QPushButton(" Import Model Offline...")
+        self.btn_import.setIcon(get_icon("upload", "#FFFFFF", 14))
+        self.btn_import.setIconSize(QSize(14, 14))
+        self.btn_import.setStyleSheet(f"QPushButton {{ background-color: {Theme.PRIMARY_PURPLE}; color: #FFFFFF; border: none; }} QPushButton:hover {{ background-color: {Theme.PRIMARY_HOVER}; }}")
         self.btn_import.clicked.connect(self.import_model)
         
         self.btn_close = QPushButton("Đóng")

@@ -23,11 +23,30 @@ class TimelineVideoSync:
         self.timeline.play_segment_requested.connect(self.play_selected_segment)
         self.timeline.workflow_reset.connect(self.cancel_segment_playback)
         self.timeline.timing_edit_started.connect(self.cancel_segment_playback)
+        track = getattr(getattr(self.timeline, "container", None), "track", None)
+        if track is not None and hasattr(track, "segment_clicked"):
+            track.segment_clicked.connect(self._on_timeline_segment_clicked)
+
+    def _is_workspace_mode_active(self) -> bool:
+        if hasattr(self.player, "get_playback_mode"):
+            return self.player.get_playback_mode() == "workspace"
+        return True
+
+    def _on_timeline_segment_clicked(self, *_args):
+        if not self._is_workspace_mode_active():
+            return
+        rng = self._selected_range()
+        if rng and hasattr(self.player, "prepare_segment_bounds"):
+            self.player.prepare_segment_bounds(rng[0], rng[1])
 
     def cancel_segment_playback(self):
+        if not self._is_workspace_mode_active():
+            return
         self.player.cancel_segment_playback(pause=True)
 
     def play_selected_segment(self):
+        if not self._is_workspace_mode_active():
+            return
         rng = self._selected_range()
         if rng:
             self.player.play_segment(rng[0], rng[1])
@@ -38,6 +57,8 @@ class TimelineVideoSync:
 
     def on_player_position_changed(self, position_ms: int):
         """Khi Video chạy, nhích Kim thời gian trên Timeline"""
+        if not self._is_workspace_mode_active():
+            return
         
         # Nếu người dùng đang giữ chuột kéo segment hoặc chủ động Seek -> Bỏ qua Video
         if self.state_manager.current in (TimelineState.EDITING_PREVIEW, TimelineState.USER_SEEKING):
@@ -49,8 +70,8 @@ class TimelineVideoSync:
 
     def on_timeline_seek_requested(self, target_ms: int):
         """Khi click vào Timeline, ép Video tua đến đoạn đó"""
-        if self._is_syncing: 
-            return # Tránh Feedback Loop
+        if self._is_syncing or not self._is_workspace_mode_active(): 
+            return # Tránh Feedback Loop & chặn sync ẩn ngoài Workspace
             
         if self.state_manager.can_transition(TimelineState.USER_SEEKING):
             self.state_manager.transition_to(TimelineState.USER_SEEKING)
@@ -61,6 +82,8 @@ class TimelineVideoSync:
 
     def _on_player_playing_changed(self, playing: bool):
         """Khi video chuyển sang trạng thái playing == True, bật lại Auto-scroll và kéo màn hình về vị trí kim đỏ nếu nằm ngoài viewport."""
+        if not self._is_workspace_mode_active():
+            return
         if playing:
             self.timeline.reset_auto_scroll()
             # Lấy vị trí kim đỏ hiện tại

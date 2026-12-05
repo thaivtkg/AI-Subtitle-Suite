@@ -345,6 +345,82 @@ def test_manual_timing_gap_range_creation(app_window, qapp):
     assert win.timeline_widget.generation_range is None
     assert len(win.timeline_widget.container.track.segments) == 3
 
+
+def test_parse_timecode_ms_accepts_flexible_formats_and_rejects_invalid():
+    from core.asr.generation_range import parse_timecode_ms
+    assert parse_timecode_ms('00:01:23,500') == 83500
+    assert parse_timecode_ms('00:01:23.5') == 83500
+    assert parse_timecode_ms('0:01:23') == 83000
+    assert parse_timecode_ms('01:23,250') == 83250
+    assert parse_timecode_ms('01:23.5') == 83500
+    assert parse_timecode_ms('01:23') == 83000
+    assert parse_timecode_ms('12.5') == 12500
+    assert parse_timecode_ms('12,05') == 12050
+    assert parse_timecode_ms('10') == 10000
+    for bad in ('', '   ', '10 seconds', '00:60:00,000', '00:00:60,000', '60:00', '-5'):
+        with pytest.raises(ValueError):
+            parse_timecode_ms(bad)
+
+
+def test_direct_start_end_manual_timing_without_selecting_gap(app_window, qapp):
+    """Entering Start and End directly on the Timeline bar (without clicking a gap first)
+    enables live preview/button and creates the corresponding timing on Enter or click."""
+    win = app_window
+    win.sub_editor.all_segments = []
+    win.timeline_data_provider.load_runtime_data([], 60000)
+    win.timeline_widget.load_project_data(60000, [])
+    win.timeline_controller.sync_from_editor_segments([])
+    qapp.processEvents()
+
+    tl = win.timeline_widget
+    # Bar is visible immediately after media loads
+    assert not tl.gap_row.isHidden()
+    assert not tl.container.start_range_edit.isReadOnly()
+    assert not tl.container.end_range_edit.isReadOnly()
+
+    # Live typing in short MM:SS / seconds format enables button without leaving focus
+    tl.container.start_range_edit.setText('00:05.5')
+    tl.container.start_range_edit.textEdited.emit('00:05.5')
+    assert tl.container.create_manual_gap_button.isEnabled() is False
+
+    tl.container.end_range_edit.setText('9.25')
+    tl.container.end_range_edit.textEdited.emit('9.25')
+    assert tl.range_validation.status == GenerationRangeStatus.VALID
+    assert tl.container.create_manual_gap_button.isEnabled() is True
+    assert tl.container.waveform._selected_range_ms == (5500, 9250)
+
+    # Pressing Enter on End creates the exact timing immediately
+    tl.container.end_range_edit.returnPressed.emit()
+    qapp.processEvents()
+    assert len(win.sub_editor.all_segments) == 1
+    seg = win.sub_editor.all_segments[0]
+    assert seg['start_ms'] == 5500
+    assert seg['end_ms'] == 9250
+    assert seg['start'] == '00:00:05,500'
+    assert seg['end'] == '00:00:09,250'
+
+    # Even when the newly created segment is focused (readOnly=True), clicking
+    # create_manual_gap_button switches straight into manual Start/End input mode
+    tl.container.track.set_selection({seg['id']})
+    tl.refresh_segment_focus()
+    assert tl.container.start_range_edit.isReadOnly() is True
+    assert tl.container.create_manual_gap_button.isEnabled() is True
+
+    tl.container.create_manual_gap_button.click()
+    qapp.processEvents()
+    assert tl.container.start_range_edit.isReadOnly() is False
+    assert tl.container.end_range_edit.isReadOnly() is False
+
+    tl.container.start_range_edit.setText('00:12')
+    tl.container.start_range_edit.textEdited.emit('00:12')
+    tl.container.end_range_edit.setText('00:15,500')
+    tl.container.end_range_edit.textEdited.emit('00:15,500')
+    tl.container.create_manual_gap_button.click()
+    qapp.processEvents()
+    assert len(win.sub_editor.all_segments) == 2
+    assert win.sub_editor.all_segments[1]['start_ms'] == 12000
+    assert win.sub_editor.all_segments[1]['end_ms'] == 15500
+
 def test_live_tap_to_time_mark_in_and_mark_out(app_window, qapp):
     """Workflow 3: Calling _on_manual_mark_in() at 10000ms and _on_manual_mark_out()
     at 12500ms creates a manual segment [00:00:10,000 -> 00:00:12,500]."""
@@ -599,6 +675,89 @@ class TestProjectOpenMergeAndTimelineFixes(unittest.TestCase):
                 win.close()
                 win.deleteLater()
 
+    def test_legacy_hardsub_typed_draft_recovers_on_load_and_self_heals_on_save(self):
+        import json
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from core.project.artifact import Artifact
+        from core.project.artifact_store import ArtifactStore
+        from core.project.artifact_types import ArtifactStatus, ArtifactType
+        from core.project.workspace_service import WorkspaceService
+        from ui.Gui import MainWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_draft = os.path.join(tmp, 'artifacts', 'draft', 'old.ai-subtitle-draft')
+            saved_fix_draft = os.path.join(tmp, 'artifacts', 'timing', 'fixed.ai-subtitle-draft')
+            os.makedirs(os.path.dirname(old_draft), exist_ok=True)
+            os.makedirs(os.path.dirname(saved_fix_draft), exist_ok=True)
+            with open(old_draft, 'w', encoding='utf-8') as f:
+                json.dump({'segments': [{'id': 's1', 'start': 0, 'end': 1000, 'text': 'OLD'}]}, f)
+            with open(saved_fix_draft, 'w', encoding='utf-8') as f:
+                json.dump({'segments': [{'id': 's1', 'start': 0, 'end': 1000, 'text': 'FIXED'}]}, f)
+
+            store = ArtifactStore()
+            store.register(Artifact(
+                artifact_id='old-draft',
+                artifact_type=ArtifactType.DRAFT,
+                path=old_draft,
+                created_at='2026-11-14T00:00:00+00:00',
+                updated_at='2026-11-14T00:00:00+00:00',
+                source_project_id='proj-1',
+                status=ArtifactStatus.READY,
+            ))
+            legacy_art = Artifact(
+                artifact_id='legacy-hardsub-draft',
+                artifact_type=ArtifactType.HARDSUB,
+                path=saved_fix_draft,
+                created_at='2026-11-17T00:00:00+00:00',
+                updated_at='2026-11-17T00:00:00+00:00',
+                source_project_id='proj-1',
+                status=ArtifactStatus.READY,
+            )
+            store.register(legacy_art)
+
+            proj = SimpleNamespace(
+                project_id='proj-1',
+                name='JMSZ38',
+                state=SimpleNamespace(
+                    active_artifact_id='legacy-hardsub-draft',
+                    subtitle_artifact_id=None,
+                    timing=None,
+                    active_subtitle_source_id='ext_1',
+                    subtitle_source_segments={'ext_1': [{'id': 's1', 'start': 0, 'end': 1000, 'text': 'OLD'}]},
+                ),
+            )
+            ps = SimpleNamespace(
+                current_project=proj,
+                project_dir=tmp,
+                artifact_store=store,
+                save_project=MagicMock(return_value=True),
+            )
+            ws = WorkspaceService(MagicMock(), ps)
+
+            # 1. Reload resolves the legacy HARDSUB-typed .ai-subtitle-draft instead of reverting to old_draft
+            self.assertEqual(ws._resolve_subtitle_artifact_path(proj), os.path.normpath(saved_fix_draft))
+
+            # 2. Saving self-heals artifact_type HARDSUB -> DRAFT and syncs subtitle_source_segments
+            win = MainWindow()
+            try:
+                win.project_service = ps
+                win.workspace_service = MagicMock()
+                win.sub_editor.all_segments = [{'id': 's1', 'start': '00:00:00,000', 'end': '00:00:01,000', 'text': 'FIXED_V2'}]
+                ok = win._save_current_project(reason='manual', notify_user=False)
+                self.assertTrue(ok)
+                self.assertEqual(legacy_art.artifact_type, ArtifactType.DRAFT)
+                self.assertEqual(proj.state.active_artifact_id, 'legacy-hardsub-draft')
+                self.assertEqual(proj.state.subtitle_source_segments['ext_1'][0]['text'], 'FIXED_V2')
+                with open(saved_fix_draft, 'r', encoding='utf-8') as f:
+                    reloaded = json.load(f)
+                self.assertEqual(reloaded['segments'][0]['text'], 'FIXED_V2')
+                self.assertEqual(ws._resolve_subtitle_artifact_path(proj), os.path.normpath(saved_fix_draft))
+            finally:
+                win.close()
+                win.deleteLater()
+
 
 # ============================================================================
 # Merged from: tests/ui/test_spotlight_hover_filter.py
@@ -709,10 +868,15 @@ def test_timeline_export_audio_button_placement_and_states(qtbot):
     widgets = [gap_layout.itemAt(i).widget() for i in range(gap_layout.count())]
     idx_play = widgets.index(timeline.container.play_segment_button)
     idx_export = widgets.index(timeline.container.export_audio_button)
+    idx_moan = widgets.index(timeline.container.moan_filter_button)
     idx_hint = widgets.index(timeline.container.range_validation)
     assert idx_export == idx_play + 1
-    assert idx_hint == idx_export + 1
+    assert idx_moan == idx_export + 1
+    assert idx_hint == idx_moan + 1
     assert timeline.container.export_audio_button.objectName() == 'btn_export_segment_audio'
+    assert timeline.container.moan_filter_button.objectName() == 'btn_timeline_moan_filter'
+    assert timeline.container.moan_filter_button.isCheckable()
+    assert timeline.container.moan_filter_button.isEnabled()
     assert not timeline.container.export_audio_button.isEnabled()
     assert not timeline.container.export_audio_button.isVisible()
     timeline.container.track.set_selection({'s1'})
@@ -757,7 +921,9 @@ def test_mainwindow_export_single_and_batch_audio_flow(qtbot, tmp_path):
     host._get_selected_sub_indices = lambda: list(host._selected)
     host._resolve_active_export_video_path = lambda: MainWindow._resolve_active_export_video_path(host)
     host._collect_exportable_segments = lambda: MainWindow._collect_exportable_segments(host)
-    with patch.object(QFileDialog, 'getSaveFileName', return_value=(out_wav, 'WAV Audio (*.wav)')), patch('ui.toast.Toast.show_success') as mock_ok, patch('ui.toast.Toast.show_warning') as mock_warn:
+    from PySide6.QtWidgets import QDialog
+    from ui.dialogs.segment_audio_export_dialog import SegmentAudioExportDialog
+    with patch.object(SegmentAudioExportDialog, 'exec', return_value=QDialog.Accepted), patch.object(SegmentAudioExportDialog, 'get_options', return_value={'audio_format': 'wav', 'merge': False, 'merge_gap_ms': 300, 'include_srt': False}), patch.object(QFileDialog, 'getSaveFileName', return_value=(out_wav, 'WAV Audio (*.wav)')), patch('ui.toast.Toast.show_success') as mock_ok, patch('ui.toast.Toast.show_warning') as mock_warn:
         MainWindow._on_export_segment_audio_requested(host)
         t0 = time.time()
         while host._audio_export_worker is not None and time.time() - t0 < 20:
@@ -768,7 +934,7 @@ def test_mainwindow_export_single_and_batch_audio_flow(qtbot, tmp_path):
         assert os.path.isfile(out_wav) and os.path.getsize(out_wav) > 1000
     host._selected = [1, 0]
     assert [x[0] for x in host._collect_exportable_segments()] == [1, 2]
-    with patch.object(QInputDialog, 'getItem', return_value=('Xuất từng đoạn riêng (.mp3)', True)), patch.object(QFileDialog, 'getExistingDirectory', return_value=batch_dir), patch('ui.toast.Toast.show_success') as mock_ok, patch('ui.toast.Toast.show_warning') as mock_warn:
+    with patch.object(SegmentAudioExportDialog, 'exec', return_value=QDialog.Accepted), patch.object(SegmentAudioExportDialog, 'get_options', return_value={'audio_format': 'mp3', 'merge': False, 'merge_gap_ms': 300, 'include_srt': False}), patch.object(QFileDialog, 'getExistingDirectory', return_value=batch_dir), patch('ui.toast.Toast.show_success') as mock_ok, patch('ui.toast.Toast.show_warning') as mock_warn:
         MainWindow._on_export_segment_audio_requested(host)
         t0 = time.time()
         while host._audio_export_worker is not None and time.time() - t0 < 20:
@@ -780,7 +946,7 @@ def test_mainwindow_export_single_and_batch_audio_flow(qtbot, tmp_path):
         assert len(exported) == 2
         assert all((f.endswith('.mp3') for f in exported))
     merged_wav = str(tmp_path / 'merged_by_stt.wav')
-    with patch.object(QInputDialog, 'getItem', return_value=('Gộp thành 1 file theo STT (.wav)', True)), patch.object(QInputDialog, 'getInt', return_value=(300, True)), patch.object(QFileDialog, 'getSaveFileName', return_value=(merged_wav, 'WAV Audio (*.wav)')), patch('ui.toast.Toast.show_success') as mock_ok, patch('ui.toast.Toast.show_warning') as mock_warn:
+    with patch.object(SegmentAudioExportDialog, 'exec', return_value=QDialog.Accepted), patch.object(SegmentAudioExportDialog, 'get_options', return_value={'audio_format': 'wav', 'merge': True, 'merge_gap_ms': 300, 'include_srt': False}), patch.object(QFileDialog, 'getSaveFileName', return_value=(merged_wav, 'WAV Audio (*.wav)')), patch('ui.toast.Toast.show_success') as mock_ok, patch('ui.toast.Toast.show_warning') as mock_warn:
         MainWindow._on_export_segment_audio_requested(host)
         t0 = time.time()
         while host._audio_export_worker is not None and time.time() - t0 < 20:
@@ -794,7 +960,7 @@ def test_mainwindow_export_single_and_batch_audio_flow(qtbot, tmp_path):
             dur_s = wf.getnframes() / float(wf.getframerate())
             assert 2.85 <= dur_s <= 3.15
     merged_mp3 = str(tmp_path / 'merged_by_stt.mp3')
-    with patch.object(QInputDialog, 'getItem', return_value=('Gộp thành 1 file theo STT (.mp3)', True)), patch.object(QInputDialog, 'getInt', return_value=(300, True)), patch.object(QFileDialog, 'getSaveFileName', return_value=(merged_mp3, 'MP3 Audio (*.mp3)')), patch('ui.toast.Toast.show_success') as mock_ok, patch('ui.toast.Toast.show_warning') as mock_warn:
+    with patch.object(SegmentAudioExportDialog, 'exec', return_value=QDialog.Accepted), patch.object(SegmentAudioExportDialog, 'get_options', return_value={'audio_format': 'mp3', 'merge': True, 'merge_gap_ms': 300, 'include_srt': False}), patch.object(QFileDialog, 'getSaveFileName', return_value=(merged_mp3, 'MP3 Audio (*.mp3)')), patch('ui.toast.Toast.show_success') as mock_ok, patch('ui.toast.Toast.show_warning') as mock_warn:
         MainWindow._on_export_segment_audio_requested(host)
         t0 = time.time()
         while host._audio_export_worker is not None and time.time() - t0 < 20:
@@ -1028,3 +1194,332 @@ def test_heatmap_toggle_disabled():
     view.heatmap_enabled = False
     color = view.get_heatmap_color(min_peak=-0.9, max_peak=0.9)
     assert color != QColor(239, 68, 68)
+
+
+def test_timeline_pin_start_and_end_buttons_placement_and_states(qtbot):
+    timeline = TimelineWidget()
+    qtbot.addWidget(timeline)
+    timeline.show()
+
+    gap_layout = timeline.gap_row.layout()
+    widgets = [gap_layout.itemAt(i).widget() for i in range(gap_layout.count())]
+    idx_start = widgets.index(timeline.container.start_range_edit)
+    idx_pin_start = widgets.index(timeline.container.btn_pin_start)
+    idx_end = widgets.index(timeline.container.end_range_edit)
+    idx_pin_end = widgets.index(timeline.container.btn_pin_end)
+    idx_play = widgets.index(timeline.container.play_segment_button)
+    idx_export = widgets.index(timeline.container.export_audio_button)
+    idx_moan = widgets.index(timeline.container.moan_filter_button)
+
+    assert idx_pin_start == idx_start + 1
+    assert idx_pin_end == idx_end + 1
+    assert idx_export == idx_play + 1
+    assert idx_moan == idx_export + 1
+    assert timeline.container.btn_pin_start.objectName() == 'btn_pin_start_playhead'
+    assert timeline.container.btn_pin_end.objectName() == 'btn_pin_end_playhead'
+    assert not timeline.btn_pin_start.isEnabled()
+    assert not timeline.btn_pin_end.isEnabled()
+
+    timeline.load_project_data(60000, [])
+    assert timeline.btn_pin_start.isEnabled()
+    assert timeline.btn_pin_end.isEnabled()
+
+    timeline.clear()
+    assert not timeline.btn_pin_start.isEnabled()
+    assert not timeline.btn_pin_end.isEnabled()
+    assert timeline._current_playhead_ms == 0
+
+
+def test_timeline_pin_start_keeps_playing_and_pin_end_pauses_before_reading_and_creates_timing(app_window, qapp):
+    win = app_window
+    win.sub_editor.all_segments = []
+    win.timeline_data_provider.load_runtime_data([], 60000)
+    win.timeline_widget.load_project_data(60000, [])
+    win.timeline_controller.sync_from_editor_segments([])
+    qapp.processEvents()
+
+    tl = win.timeline_widget
+    assert tl.playhead_ms_provider is not None
+
+    # Mock playback state & verify call order: End pin MUST pause BEFORE reading playhead!
+    call_log = []
+    state = {'playing': True, 'pos_ms': 12345}
+
+    def _pause_main():
+        call_log.append('pause')
+        state['playing'] = False
+        if 'freeze_to' in state and state['freeze_to'] is not None:
+            state['pos_ms'] = state['freeze_to']
+            state['freeze_to'] = None
+
+    def _get_pos():
+        call_log.append('read_pos')
+        return state['pos_ms']
+
+    win.video_player.cancel_segment_playback = MagicMock(side_effect=lambda **kw: call_log.append('cancel_seg'))
+    win.video_player.player.pause = _pause_main
+    win.video_player._aux_player = MagicMock()
+    win.video_player.get_current_time_ms = _get_pos
+    win.timeline_controller.state_manager.playhead_ms = 0
+
+    # 1. Pin Start while playing: must NOT pause, must NOT modify End
+    tl.btn_pin_start.click()
+    qapp.processEvents()
+    assert state['playing'] is True
+    assert 'pause' not in call_log
+    assert tl.container.start_range_edit.text() == '00:00:12,345'
+    assert tl.container.end_range_edit.text() == ''
+
+    # 2. Pin End: pauses FIRST, reads frozen 15800ms, enables Tạo Timing & highlights waveform
+    call_log.clear()
+    state['freeze_to'] = 15800
+    tl.btn_pin_end.click()
+    qapp.processEvents()
+    assert state['playing'] is False
+    assert call_log.index('pause') < call_log.index('read_pos')
+    assert tl.container.start_range_edit.text() == '00:00:12,345'
+    assert tl.container.end_range_edit.text() == '00:00:15,800'
+    assert tl.container.waveform._selected_range_ms == (12345, 15800)
+    assert tl.container.create_manual_gap_button.isEnabled() is True
+
+    # 3. Pin End again (e.g. scrubbed slightly): keeps Start, overwrites End
+    state['pos_ms'] = 15400
+    tl.btn_pin_end.click()
+    qapp.processEvents()
+    assert tl.container.start_range_edit.text() == '00:00:12,345'
+    assert tl.container.end_range_edit.text() == '00:00:15,400'
+    assert tl.container.waveform._selected_range_ms == (12345, 15400)
+
+    # 4. Pressing Enter creates the manual timing segment in sub_editor
+    tl.container.end_range_edit.returnPressed.emit()
+    qapp.processEvents()
+    assert len(win.sub_editor.all_segments) == 1
+    created = win.sub_editor.all_segments[0]
+    assert created['start_ms'] == 12345
+    assert created['end_ms'] == 15400
+
+    # 5. While an existing segment is focused (readOnly=True), Pin Start unlocks & clears old End without pausing
+    tl.container.track.set_selection({created['id']})
+    tl.refresh_segment_focus()
+    assert tl.container.start_range_edit.isReadOnly() is True
+    state['playing'] = True
+    state['pos_ms'] = 20000
+    call_log.clear()
+    tl.btn_pin_start.click()
+    qapp.processEvents()
+    assert state['playing'] is True
+    assert 'pause' not in call_log
+    assert tl.container.start_range_edit.isReadOnly() is False
+    assert tl.container.start_range_edit.text() == '00:00:20,000'
+    assert tl.container.end_range_edit.text() == ''
+
+    # 6. While focused, Pin End pauses, unlocks, clears old Start, fills End & prompts for Start
+    tl.container.track.set_selection({created['id']})
+    tl.refresh_segment_focus()
+    assert tl.container.end_range_edit.isReadOnly() is True
+    state['playing'] = True
+    state['pos_ms'] = 25500
+    call_log.clear()
+    tl.btn_pin_end.click()
+    qapp.processEvents()
+    assert state['playing'] is False
+    assert tl.container.start_range_edit.isReadOnly() is False
+    assert tl.container.start_range_edit.text() == ''
+    assert tl.container.end_range_edit.text() == '00:00:25,500'
+    assert 'Start' in tl.container.range_validation.text()
+
+
+def test_waveform_selection_badge_stays_inside_selected_rect(qapp):
+    """Selection time badge on WaveformView must progressively shorten or hide so it never overflows selected_rect."""
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    wf = WaveformView()
+    wf.resize(1200, 90)
+    wf.duration_ms = 2_000_000
+    wf.set_selected_range(1_688_530, 1_690_270)
+    fm = QFontMetrics(QFont("Segoe UI", 9, QFont.Bold))
+
+    # Wide box: full timestamp + ms fits strictly inside
+    wide_rect = QRect(100, 1, 360, 88)
+    badge = wf._compute_selection_badge_layout(wide_rect, fm)
+    assert badge is not None
+    rect, text = badge
+    assert text == "1688.530s - 1690.270s (1740ms)"
+    assert rect.left() >= wide_rect.left()
+    assert rect.right() <= wide_rect.right()
+
+    # Medium box (reproduces reported screenshot ~180px): compacts and stays strictly inside
+    med_rect = QRect(100, 1, 180, 88)
+    badge_med = wf._compute_selection_badge_layout(med_rect, fm)
+    assert badge_med is not None
+    rect_med, text_med = badge_med
+    assert rect_med.left() >= med_rect.left()
+    assert rect_med.right() <= med_rect.right()
+    assert "1688.53" in text_med or "1.74s" in text_med
+
+    # Narrow box (~60px): falls back to duration only, stays strictly inside
+    narrow_rect = QRect(100, 1, 60, 88)
+    badge_narrow = wf._compute_selection_badge_layout(narrow_rect, fm)
+    assert badge_narrow is not None
+    rect_n, text_n = badge_narrow
+    assert rect_n.left() >= narrow_rect.left()
+    assert rect_n.right() <= narrow_rect.right()
+    assert "1.74s" in text_n
+
+    # Ultra-tiny box (<24px inner): hides badge cleanly instead of overflowing
+    tiny_rect = QRect(100, 1, 20, 88)
+    assert wf._compute_selection_badge_layout(tiny_rect, fm) is None
+    wf.close()
+
+
+def test_waveform_ready_wires_jog_audio_pcm_for_alt_drag(qapp, tmp_path, monkeypatch):
+    """Opening a video caches 8kHz PCM and loads it into timeline_widget.jog_engine so Alt+drag produces audio."""
+    from core.timeline.waveform_service import WaveformService
+    from core.runtime.runtime_paths import RuntimePaths
+    from ui.Gui import MainWindow
+
+    video = tmp_path / "tone.mp4"
+    video.write_bytes(b"fake-video")
+    fake_pcm = (np.sin(np.linspace(0, 200, 8000)) * 12000).astype(np.int16)
+
+    monkeypatch.setattr(RuntimePaths, "get_user_data_dir", staticmethod(lambda: tmp_path))
+    monkeypatch.setattr(WaveformService, "_extract_raw_pcm_8k", staticmethod(lambda _p: fake_pcm))
+
+    peaks = WaveformService.generate_waveform_peaks(str(video))
+    assert peaks.shape == (100, 2)
+    pcm = WaveformService.load_or_extract_jog_pcm(str(video))
+    assert pcm is not None and len(pcm) == 8000
+
+    # Verify _on_waveform_ready_slot delivers pending PCM into timeline_widget.jog_engine
+    win = MainWindow.__new__(MainWindow)
+    win.queue_mgr = SimpleNamespace(active_vid=str(video))
+    win.generation_panel = SimpleNamespace(set_video_duration=lambda _d: None)
+    win.timeline_data_provider = SimpleNamespace(load_runtime_data=lambda _s, _d: None, get_all_segments=lambda: [])
+    win.sub_editor = SimpleNamespace(all_segments=[])
+    win.timeline_widget = TimelineWidget()
+    win._emit_debug_event = lambda *_a, **_kw: None
+    win._pending_jog_pcm = {os.path.normpath(str(video)).casefold(): pcm}
+
+    MainWindow._on_waveform_ready_slot(win, str(video), 1000, peaks)
+    assert win.timeline_widget.jog_engine.pcm_data is not None
+    raw = win.timeline_widget.jog_engine.extract_slice(500, 60)
+    assert len(raw) > 0
+    win.timeline_widget.clear()
+    assert win.timeline_widget.jog_engine.pcm_data is None
+    win.timeline_widget.close()
+
+
+def test_contextual_snap_edge_to_playhead_button_visibility_and_resize(qapp):
+    """Contextual Start/End-to-Playhead button shows/hides by playhead position and resizes via ResizeStart/ResizeEnd."""
+    from core.timeline.timeline_controller import TimelineController
+    from core.timeline.timeline_data_provider import TimelineDataProvider
+    from core.subtitle.global_undo_manager import GlobalUndoManager
+    from types import SimpleNamespace
+
+    tl = TimelineWidget()
+    tl.resize(900, 240)
+    tl.show()
+    qapp.processEvents()
+
+    provider = TimelineDataProvider()
+    provider.load_runtime_data(
+        [{'id': 'seg210', 'stt': '210', 'start': '00:00:05,000', 'end': '00:00:09,000', 'text': ''}],
+        20000,
+    )
+    tl.load_project_data(20000, provider.get_all_segments())
+
+    # Minimal mock project service supporting ResizeStartCommand / ResizeEndCommand
+    artifact = SimpleNamespace(revision=1)
+    project_service = SimpleNamespace(
+        current_project=SimpleNamespace(state=SimpleNamespace(active_artifact_id='a1', subtitle_artifact_id='a1')),
+        artifact_store=SimpleNamespace(get=lambda _aid: artifact),
+        mark_dirty=lambda: None,
+    )
+    undo_mgr = GlobalUndoManager()
+    controller = TimelineController(project_service, tl, provider, undo_manager=undo_mgr)
+
+    btn = tl.btn_snap_edge_to_playhead
+    # 1. No segment selected -> hidden
+    assert btn.isHidden() is True
+
+    # 2. Select seg210 [5000, 9000], playhead inside at 7500 -> shows "⇤ Kéo Start → Kim"
+    tl.container.track.set_selection({'seg210'})
+    tl.update_playhead(7500)
+    tl.refresh_segment_focus()
+    assert btn.isHidden() is False
+    assert "Start" in btn.text()
+
+    # Click -> Start moves to 7500 and button hides since Start == Playhead!
+    btn.click()
+    qapp.processEvents()
+    seg = provider.get_segment('seg210')
+    assert seg.start_ms == 7500
+    assert seg.end_ms == 9000
+    assert btn.isHidden() is True
+
+    # 3. Move playhead outside right at 11200 -> shows "⇥ Kéo End → Kim"
+    tl.update_playhead(11200)
+    assert btn.isHidden() is False
+    assert "End" in btn.text()
+
+    # Click -> End moves to 11200 and button hides since End == Playhead!
+    btn.click()
+    qapp.processEvents()
+    seg = provider.get_segment('seg210')
+    assert seg.start_ms == 7500
+    assert seg.end_ms == 11200
+    assert btn.isHidden() is True
+
+    # 4. Undo restores End to 9000
+    controller.handle_undo()
+    assert provider.get_segment('seg210').end_ms == 9000
+
+    # 5. Playhead outside left at 4000 -> shows "⇤ Kéo Start → Kim"
+    tl.update_playhead(4000)
+    assert btn.isHidden() is False
+    assert "Start" in btn.text()
+    btn.click()
+    qapp.processEvents()
+    assert provider.get_segment('seg210').start_ms == 4000
+
+    # Verify contextual 3-button budget across all timeline bottom-bar states
+    action_buttons = [
+        tl.btn_snap_overlap,
+        tl.btn_snap_edge_to_playhead,
+        tl.container.create_manual_gap_button,
+        tl.container.generate_gap_button,
+        tl.container.play_segment_button,
+        tl.container.export_audio_button,
+        tl.container.moan_filter_button,
+    ]
+    def _visible_buttons():
+        return [b for b in action_buttons if not b.isHidden()]
+
+    # Focused + playhead on edge (no overlap): Play + Xuất Audio + Rõ thoại = 3
+    assert len(_visible_buttons()) == 3
+    assert set(_visible_buttons()) == {tl.container.play_segment_button, tl.container.export_audio_button, tl.container.moan_filter_button}
+
+    # Focused + playhead off-edge (no overlap): Kéo Start/End + Play + Xuất Audio = 3
+    tl.update_playhead(5000)
+    assert len(_visible_buttons()) == 3
+    assert set(_visible_buttons()) == {tl.btn_snap_edge_to_playhead, tl.container.play_segment_button, tl.container.export_audio_button}
+
+    # Focused + playhead off-edge + overlap: Kéo Start/End keeps priority over project-wide Snap viền = 3
+    tl._on_overlap_status_changed(1)
+    assert len(_visible_buttons()) == 3
+    assert set(_visible_buttons()) == {tl.btn_snap_edge_to_playhead, tl.container.play_segment_button, tl.container.export_audio_button}
+
+    # Focused + playhead on edge + overlap: Snap viền takes the slot = 3
+    tl.update_playhead(4000)
+    assert len(_visible_buttons()) == 3
+    assert set(_visible_buttons()) == {tl.btn_snap_overlap, tl.container.play_segment_button, tl.container.export_audio_button}
+
+    # Overlap resolved + gap / manual input mode (no segment selected): Tạo Timing + Generate + Rõ thoại = 3
+    tl._on_overlap_status_changed(0)
+    tl.clear_gap_selection()
+    tl.container.track.set_selection(set())
+    tl.refresh_segment_focus()
+    assert len(_visible_buttons()) == 3
+    assert set(_visible_buttons()) == {tl.container.create_manual_gap_button, tl.container.generate_gap_button, tl.container.moan_filter_button}
+    assert btn.isHidden() is True
+    tl.close()

@@ -9,6 +9,9 @@ _LEGACY_VAD_PRESET_MAP = {
     "standard": "standard",
     "anime_ja_shared": "standard",
     "cfg9": "cfg9",
+    "cfg-9 anime ja": "cfg9",
+    "giọng vang / bắt trọn timing (reverb)": "cfg9",
+    "giọng vang / reverb": "cfg9",
     "anime_ja_large_v3": "anime_ja_large_v3",
     "anime_ja_kotoba": "anime_ja_kotoba",
     "live_action": "live_action",
@@ -61,6 +64,7 @@ class TimingState:
     vad_max_speech_duration_s: float = 30.0
     condition_on_previous_text: bool = True
     apply_preset_to_rescan: bool = False
+    moan_filter: bool = False
     specialized_model: str = ""
 
     status: str = "IDLE"  # IDLE, RUNNING, COMPLETED, FAILED

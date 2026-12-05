@@ -54,7 +54,7 @@ def test_faster_whisper_auto_downgrades_to_int8_float16_when_vram_exceeds_65_per
     service = FasterWhisperService(device='cuda')
     loaded_configs = []
 
-    def fake_whisper_model(path, device=None, compute_type=None, download_root=None):
+    def fake_whisper_model(path, device=None, compute_type=None, download_root=None, **_kwargs):
         loaded_configs.append((path, device, compute_type))
         mock_m = MagicMock()
         seg = MagicMock(start=0.0, end=1.5, text='テスト', words=None)
@@ -100,7 +100,7 @@ def test_timing_batch_worker_downgrades_mid_generation_on_high_vram(tmp_path):
         return next(vram_samples, (3.2, 6.0))
     created_computes = []
 
-    def fake_whisper_model(path, device=None, compute_type=None, download_root=None):
+    def fake_whisper_model(path, device=None, compute_type=None, download_root=None, **_kwargs):
         created_computes.append(compute_type)
         m = MagicMock()
         seg1 = MagicMock(start=0.5, end=2.0, words=None, text='テスト1', no_speech_prob=0.0, avg_logprob=-0.2)
@@ -207,19 +207,19 @@ def test_cfg9_preset_tunable_and_apply_to_rescan_and_batch(qapp, tmp_path):
     idx_cfg9 = panel.cmb_vad_preset.findData('cfg9')
     assert idx_cfg9 >= 0
     panel.cmb_vad_preset.setCurrentIndex(idx_cfg9)
-    assert panel.chk_vad.isChecked() is True
+    assert panel.chk_vad.isChecked() is False
     assert panel.chk_word_timestamps.isChecked() is True
-    assert panel.spin_min_silence.value() == 300
-    assert abs(panel.spin_vad_threshold.value() - 0.35) < 0.001
-    assert panel.spin_speech_pad.value() == 300
-    assert abs(panel.spin_max_speech.value() - 6.0) < 0.001
+    assert panel.spin_min_silence.value() == 200
+    assert abs(panel.spin_vad_threshold.value() - 0.10) < 0.001
+    assert panel.spin_speech_pad.value() == 350
+    assert abs(panel.spin_max_speech.value() - 15.0) < 0.001
     panel.spin_min_silence.setValue(350)
     assert panel.cmb_vad_preset.currentData() == 'custom'
     req_full = panel._build_asr_request()
     assert req_full.min_silence_ms == 350
-    assert abs(req_full.vad_threshold - 0.35) < 0.001
-    assert req_full.vad_speech_pad_ms == 300
-    assert abs(req_full.vad_max_speech_duration_s - 6.0) < 0.001
+    assert abs(req_full.vad_threshold - 0.10) < 0.001
+    assert req_full.vad_speech_pad_ms == 350
+    assert abs(req_full.vad_max_speech_duration_s - 15.0) < 0.001
     assert req_full.word_timestamps is True
     panel.cmb_vad_preset.setCurrentIndex(idx_cfg9)
     panel.chk_apply_preset_rescan.setChecked(True)
@@ -237,18 +237,19 @@ def test_cfg9_preset_tunable_and_apply_to_rescan_and_batch(qapp, tmp_path):
     win.subtitle_whisper_service = MagicMock(device='cuda')
     with patch('core.project.model_manager.ModelManager.is_installed', return_value=True), patch('core.project.hardware_checker.HardwareChecker.get_vram_usage', return_value=(1.0, 4.0)), patch.object(SegmentScanWorker, 'start'), patch.object(BatchSegmentScanWorker, 'start'):
         win._on_segment_scan_requested('s1', 15000, 17000)
-        assert win.scan_worker.request.use_vad is True
-        assert win.scan_worker.request.min_silence_ms == 300
-        assert abs(win.scan_worker.request.vad_threshold - 0.35) < 0.001
-        assert win.scan_worker.request.vad_speech_pad_ms == 300
-        assert abs(win.scan_worker.request.vad_max_speech_duration_s - 6.0) < 0.001
+        assert win.scan_worker.request.use_vad is False
+        assert win.scan_worker.request.min_silence_ms == 200
+        assert abs(win.scan_worker.request.vad_threshold - 0.10) < 0.001
+        assert win.scan_worker.request.vad_speech_pad_ms == 350
+        assert abs(win.scan_worker.request.vad_max_speech_duration_s - 15.0) < 0.001
         assert win.scan_worker.request.word_timestamps is True
+        assert win.scan_worker.request.no_speech_threshold == 0.80
         win._on_batch_segment_scan_requested([0])
-        assert win._batch_scan_worker.request.use_vad is True
-        assert win._batch_scan_worker.request.min_silence_ms == 300
-        assert abs(win._batch_scan_worker.request.vad_threshold - 0.35) < 0.001
-        assert win._batch_scan_worker.request.vad_speech_pad_ms == 300
-        assert abs(win._batch_scan_worker.request.vad_max_speech_duration_s - 6.0) < 0.001
+        assert win._batch_scan_worker.request.use_vad is False
+        assert win._batch_scan_worker.request.min_silence_ms == 200
+        assert abs(win._batch_scan_worker.request.vad_threshold - 0.10) < 0.001
+        assert win._batch_scan_worker.request.vad_speech_pad_ms == 350
+        assert abs(win._batch_scan_worker.request.vad_max_speech_duration_s - 15.0) < 0.001
         assert win._batch_scan_worker.request.word_timestamps is True
 
 
@@ -336,3 +337,61 @@ def test_batch_scan_progress_dialog_ui(qapp):
         assert dlg.minimum() == 0
     finally:
         dlg.close()
+
+
+def test_whisper_load_falls_back_on_cuda_oom_and_timing_worker_uses_it(tmp_path):
+    from core.asr.faster_whisper_service import (
+        build_whisper_fallback_candidates,
+        is_cuda_oom_error,
+        load_whisper_model_with_oom_fallback,
+    )
+
+    assert build_whisper_fallback_candidates('cuda', 'float16') == [('cuda', 'float16'), ('cuda', 'int8_float16'), ('cuda', 'int8'), ('cpu', 'int8')]
+    assert build_whisper_fallback_candidates('cuda', 'int8') == [('cuda', 'int8'), ('cpu', 'int8')]
+    assert build_whisper_fallback_candidates('cpu', 'int8') == [('cpu', 'int8')]
+    assert is_cuda_oom_error(RuntimeError('CUDA failed with error out of memory')) is True
+    assert is_cuda_oom_error(RuntimeError('model file missing')) is False
+
+    attempts = []
+
+    def fake_model(path, device=None, compute_type=None, **_kw):
+        attempts.append((device, compute_type))
+        if device == 'cuda':
+            raise RuntimeError('CUDA failed with error out of memory')
+        return MagicMock()
+
+    with patch('faster_whisper.WhisperModel', side_effect=fake_model), patch('torch.cuda.empty_cache'):
+        _m, dev, comp = load_whisper_model_with_oom_fallback('large-v3', device='cuda', compute_type='int8_float16', download_root='m', local_files_only=True)
+    assert (dev, comp) == ('cpu', 'int8')
+    assert attempts == [('cuda', 'int8_float16'), ('cuda', 'int8'), ('cpu', 'int8')]
+
+    # Non-OOM errors must still propagate
+    with patch('faster_whisper.WhisperModel', side_effect=RuntimeError('bad model')):
+        with pytest.raises(RuntimeError, match='bad model'):
+            load_whisper_model_with_oom_fallback('x', device='cuda', compute_type='float16', download_root='m', local_files_only=True)
+
+    # TimingBatchWorker.run must survive OOM at load time (the reported crash)
+    req = TimingRunRequest(video_path=str(tmp_path / 'video.mp4'), model_size='large-v3', compute_type='int8_float16', language='ja', use_vad=False, start_ms=0, target_segment_count=1, max_window_ms=10000, overlap_ms=0)
+    worker = TimingBatchWorker(req)
+    errors = []
+    computes = []
+    worker.error_signal.connect(errors.append)
+    worker.effective_compute_signal.connect(computes.append)
+    seg = MagicMock(start=0.5, end=2.0, words=None, text='テスト', no_speech_prob=0.0, avg_logprob=-0.2)
+    cpu_model = MagicMock()
+    cpu_model.transcribe.return_value = ([seg], MagicMock(duration=10.0))
+
+    def worker_model(path, device=None, compute_type=None, **_kw):
+        if device == 'cuda':
+            raise RuntimeError('CUDA failed with error out of memory')
+        return cpu_model
+
+    def fake_ffmpeg_run(cmd, **kwargs):
+        with open(cmd[-1], 'wb') as f:
+            f.write(b'\x00' * 4096)
+        return MagicMock(returncode=0, stderr='')
+
+    with patch('torch.cuda.is_available', return_value=True), patch('torch.cuda.empty_cache'), patch('faster_whisper.WhisperModel', side_effect=worker_model), patch('core.project.model_manager.ModelManager.get_model_path_for_inference', return_value='large-v3'), patch('core.project.hardware_checker.HardwareChecker.get_vram_usage', return_value=(0.8, 4.0)), patch('subprocess.run', side_effect=fake_ffmpeg_run):
+        worker.run()
+    assert not errors, errors
+    assert computes[-1] == 'int8'

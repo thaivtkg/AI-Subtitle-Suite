@@ -12,6 +12,7 @@ class SubtitleGenerationWorker(QThread):
 
     batch_success_signal = Signal(object, object)
     batch_progress_signal = Signal(int, int)
+    segment_streamed_signal = Signal(object, dict)
     error_signal = Signal(str)
 
     def __init__(
@@ -43,8 +44,13 @@ class SubtitleGenerationWorker(QThread):
             register_cb = getattr(
                 self.whisper_service, "set_batch_progress_callback", None
             )
+            register_seg_cb = getattr(
+                self.whisper_service, "set_segment_stream_callback", None
+            )
             if callable(register_cb):
                 register_cb(self.batch_progress_signal.emit)
+            if callable(register_seg_cb):
+                register_seg_cb(lambda seg: self.segment_streamed_signal.emit(self.batch, seg))
             try:
                 result = self.whisper_service.transcribe_batch(
                     self.request, self.batch, lambda: self._is_cancelled
@@ -52,6 +58,8 @@ class SubtitleGenerationWorker(QThread):
             finally:
                 if callable(register_cb):
                     register_cb(None)
+                if callable(register_seg_cb):
+                    register_seg_cb(None)
             if self._is_cancelled:
                 return
             if result.error:

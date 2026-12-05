@@ -548,6 +548,26 @@ class TestTimingAndGenerationProgressBar(unittest.TestCase):
         self.assertEqual(panel.spin_batch_val.minimum(), 1)
         self.assertEqual(panel.spin_batch_val.value(), 5)
 
+    def test_spin_box_allows_segment_batch_below_five_in_timing_mode(self):
+        """Timing Draft + Segment-based mode allows batch sizes down to 1 (including < 5)."""
+        mock_svc = MagicMock()
+        mock_svc.project_service = MagicMock()
+        mock_svc.project_service.current_project = None
+        panel = SubtitleGenerationPanel(mock_svc)
+        try:
+            timing_idx = panel.cmb_mode.findData('timing')
+            panel.cmb_mode.setCurrentIndex(timing_idx)
+            seg_idx = panel.cmb_batch_mode.findData('segments')
+            panel.cmb_batch_mode.setCurrentIndex(seg_idx)
+            self.assertEqual(panel.spin_batch_val.minimum(), 1)
+            self.assertEqual(panel.spin_batch_val.maximum(), 50)
+            panel.spin_batch_val.setValue(1)
+            self.assertEqual(panel.spin_batch_val.value(), 1)
+            panel.spin_batch_val.setValue(3)
+            self.assertEqual(panel.spin_batch_val.value(), 3)
+        finally:
+            panel.deleteLater()
+
     def test_main_window_timing_state_changed_running_updates_progress_bar(self):
         """Kiểm tra MainWindow._on_timing_state_changed khi RUNNING sẽ cập nhật tức thì thanh tiến trình về 0% có kèm số câu."""
         from ui.Gui import MainWindow
@@ -628,7 +648,6 @@ from ui.pages.dashboard_page import DashboardPage
 from ui.pages.settings_page import SettingsCenterPage
 from ui.pages.export_center_page import ExportCenterPage
 from ui.pages.draft_center_page import DraftCenterPage
-from ui.pages.help_center_page import HelpCenterPage
 from ui.theme import Theme
 from ui.widgets.liquid_theme_engine import LiquidThemeEngine
 _app = QApplication.instance() or QApplication([])
@@ -750,10 +769,10 @@ class TestUIVisualIntegrity:
         assert len(all_issues) == 0, f'Phát hiện lỗi trong các Dialog: {all_issues}'
 
     def test_tc_ui_audit_04_all_pages_visual_and_text_integrity(self):
-        """TC-UI-AUDIT-04: Dò quét toàn bộ 5 Pages trong Drawer/Navigation:
-        - DashboardPage, SettingsCenterPage, ExportCenterPage, DraftCenterPage, HelpCenterPage.
+        """TC-UI-AUDIT-04: Dò quét toàn bộ 4 Pages hiện hành trong Navigation:
+        - DashboardPage, SettingsCenterPage, ExportCenterPage, DraftCenterPage.
         """
-        pages = [('DashboardPage', DashboardPage()), ('SettingsCenterPage', SettingsCenterPage()), ('ExportCenterPage', ExportCenterPage()), ('DraftCenterPage', DraftCenterPage()), ('HelpCenterPage', HelpCenterPage())]
+        pages = [('DashboardPage', DashboardPage()), ('SettingsCenterPage', SettingsCenterPage()), ('ExportCenterPage', ExportCenterPage()), ('DraftCenterPage', DraftCenterPage())]
         all_issues = []
         for name, page in pages:
             all_issues.extend(UIInspector.audit_widget_tree(page, name))

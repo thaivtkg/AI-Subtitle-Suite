@@ -48,93 +48,95 @@ class QuickFolderProjectDialog(QDialog):
             self.set_folder(self.current_folder)
 
     def _setup_ui(self):
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #0F172A;
-                color: #F8FAFC;
-                border: 1px solid #334155;
+        from ui.theme import Theme
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: {Theme.BG_APP};
+                color: {Theme.TEXT_PRIMARY};
+                border: 1px solid {Theme.BORDER_MUTED};
+                border-radius: 10px;
+            }}
+            QLabel {{
+                color: {Theme.TEXT_PRIMARY};
+                font-family: {Theme.FONT_FAMILY};
+            }}
+            QLineEdit {{
+                background-color: {Theme.SURFACE_ELEVATED};
+                color: {Theme.TEXT_PRIMARY};
+                border: 1px solid {Theme.BORDER_MUTED};
                 border-radius: 8px;
-            }
-            QLabel {
-                color: #F8FAFC;
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            }
-            QLineEdit {
-                background-color: #1E293B;
-                color: #F8FAFC;
-                border: 1px solid #334155;
-                border-radius: 6px;
                 padding: 6px 12px;
                 font-size: 13px;
-            }
-            QLineEdit:focus {
-                border: 1px solid #38BDF8;
-            }
-            QTableWidget {
-                background-color: #1E293B;
-                color: #F8FAFC;
-                border: 1px solid #334155;
-                border-radius: 6px;
-                gridline-color: #334155;
-                selection-background-color: #0369A1;
-                selection-color: #F8FAFC;
+            }}
+            QLineEdit:focus {{
+                border: 1.5px solid {Theme.CYAN};
+            }}
+            QTableWidget {{
+                background-color: {Theme.SURFACE};
+                color: {Theme.TEXT_PRIMARY};
+                border: 1px solid {Theme.BORDER};
+                border-radius: 8px;
+                gridline-color: {Theme.BORDER};
+                selection-background-color: rgba(56, 189, 248, 0.18);
+                selection-color: {Theme.TEXT_PRIMARY};
                 font-size: 13px;
-            }
-            QHeaderView::section {
-                background-color: #0F172A;
-                color: #94A3B8;
+            }}
+            QHeaderView::section {{
+                background-color: {Theme.SURFACE_ELEVATED};
+                color: {Theme.TEXT_SECONDARY};
                 font-weight: 600;
                 font-size: 12px;
                 border: none;
-                border-bottom: 1px solid #334155;
+                border-bottom: 1px solid {Theme.BORDER};
                 padding: 8px 6px;
-            }
-            QPushButton {
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            }}
+            QPushButton {{
+                font-family: {Theme.FONT_FAMILY};
                 font-size: 13px;
                 font-weight: 500;
                 padding: 6px 14px;
-                border-radius: 6px;
-                background-color: #334155;
-                color: #F8FAFC;
-                border: 1px solid #475569;
-            }
-            QPushButton:hover {
-                background-color: #475569;
-            }
-            QPushButton#btn_close_header {
+                border-radius: 8px;
+                background-color: {Theme.SURFACE_ELEVATED};
+                color: {Theme.TEXT_PRIMARY};
+                border: 1px solid {Theme.BORDER_MUTED};
+            }}
+            QPushButton:hover {{
+                background-color: {Theme.SURFACE_SOFT};
+                border-color: {Theme.CYAN};
+            }}
+            QPushButton#btn_close_header {{
                 background-color: transparent;
-                color: #94A3B8;
+                color: {Theme.TEXT_SECONDARY};
                 border: none;
                 font-size: 15px;
                 font-weight: bold;
                 border-radius: 4px;
                 padding: 0px;
-            }
-            QPushButton#btn_close_header:hover {
-                background-color: #EF4444;
+            }}
+            QPushButton#btn_close_header:hover {{
+                background-color: {Theme.DANGER};
                 color: #FFFFFF;
-            }
-            QPushButton#btn_primary {
-                background-color: #0284C7;
+            }}
+            QPushButton#btn_primary {{
+                background-color: {Theme.PRIMARY_PURPLE};
                 color: #FFFFFF;
                 border: none;
                 font-weight: 600;
                 padding: 7px 18px;
-            }
-            QPushButton#btn_primary:hover {
-                background-color: #0369A1;
-            }
-            QPushButton#btn_primary:disabled {
-                background-color: #1E293B;
-                color: #64748B;
-            }
-            QFrame.card {
-                background-color: #1E293B;
-                border: 1px solid #334155;
-                border-radius: 6px;
+            }}
+            QPushButton#btn_primary:hover {{
+                background-color: {Theme.PRIMARY_HOVER};
+            }}
+            QPushButton#btn_primary:disabled {{
+                background-color: {Theme.SURFACE_SOFT};
+                color: {Theme.TEXT_DISABLED};
+            }}
+            QFrame.card {{
+                background-color: {Theme.SURFACE};
+                border: 1px solid {Theme.BORDER};
+                border-radius: 8px;
                 padding: 10px;
-            }
+            }}
         """)
 
         layout = QVBoxLayout(self)
@@ -148,10 +150,10 @@ class QuickFolderProjectDialog(QDialog):
 
         title_vbox = QVBoxLayout()
         title_vbox.setSpacing(2)
-        lbl_title = QLabel("📁 Tạo Dự Án Nhanh Từ Thư Mục Video")
-        lbl_title.setStyleSheet("font-size: 17px; font-weight: bold; color: #38BDF8;")
+        lbl_title = QLabel("Tạo Dự Án Nhanh Từ Thư Mục Video")
+        lbl_title.setStyleSheet(f"font-size: 17px; font-weight: bold; color: {Theme.CYAN};")
         lbl_subtitle = QLabel("Tự động quét video, kiểm tra dự án kề bên và nạp hàng loạt vào Workspace & Hàng đợi.")
-        lbl_subtitle.setStyleSheet("font-size: 12px; color: #94A3B8;")
+        lbl_subtitle.setStyleSheet(f"font-size: 12px; color: {Theme.TEXT_SECONDARY};")
         title_vbox.addWidget(lbl_title)
         title_vbox.addWidget(lbl_subtitle)
 
@@ -173,7 +175,7 @@ class QuickFolderProjectDialog(QDialog):
         folder_layout = QHBoxLayout()
         folder_layout.setSpacing(8)
         lbl_folder = QLabel("Thư mục:")
-        lbl_folder.setStyleSheet("font-weight: 600; color: #CBD5E1;")
+        lbl_folder.setStyleSheet(f"font-weight: 600; color: {Theme.TEXT_PRIMARY};")
         self.folder_path_input = QLineEdit()
         self.folder_path_input.setPlaceholderText("Đường dẫn thư mục chứa video...")
         self.folder_path_input.returnPressed.connect(self._on_folder_input_submitted)

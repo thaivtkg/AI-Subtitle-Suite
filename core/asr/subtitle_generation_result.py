@@ -16,3 +16,4 @@ class SubtitleGenerationResult:
     batch_id: str
     segments: List[WhisperSegmentResult]
     error: Optional[str] = None
+    moan_filtered: bool = False

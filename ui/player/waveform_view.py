@@ -113,6 +113,43 @@ class WaveformView(QWidget):
         x2 = self._ms_to_x(end_ms)
         return QRect(x1, 1, max(1, x2 - x1), max(1, self.height() - 2))
 
+    def _compute_selection_badge_layout(self, selected_rect: QRect, font_metrics) -> tuple[QRect, str] | None:
+        """Fit the selection time badge strictly inside selected_rect so it never overflows the highlight border."""
+        if self._selected_range_ms is None or selected_rect is None:
+            return None
+        inner_left = max(0, selected_rect.left() + 4)
+        inner_right = min(self.width(), selected_rect.right() - 3)
+        avail_w = inner_right - inner_left
+        if avail_w < 24:
+            return None
+
+        start_ms, end_ms = self._selected_range_ms
+        dur = max(0, int(end_ms - start_ms))
+        pad = 10
+        candidates = (
+            f"{start_ms / 1000:.3f}s - {end_ms / 1000:.3f}s ({dur}ms)",
+            f"{start_ms / 1000:.2f}s - {end_ms / 1000:.2f}s ({dur / 1000:.2f}s)",
+            f"{start_ms / 1000:.2f}s - {end_ms / 1000:.2f}s",
+            f"{dur / 1000:.2f}s" if dur >= 1000 else f"{dur}ms",
+        )
+        chosen_text = None
+        chosen_width = 0
+        for candidate in candidates:
+            w = font_metrics.horizontalAdvance(candidate) + pad
+            if w <= avail_w:
+                chosen_text = candidate
+                chosen_width = w
+                break
+
+        if chosen_text is None:
+            elided = font_metrics.elidedText(candidates[-1], Qt.ElideRight, max(1, avail_w - pad))
+            if not elided or elided == "…":
+                return None
+            chosen_text = elided
+            chosen_width = min(avail_w, font_metrics.horizontalAdvance(chosen_text) + pad)
+
+        return QRect(inner_left, 5, chosen_width, 18), chosen_text
+
     def update_geometry_size(self):
         """Tính toán và thiết lập chiều dài thực tế của Widget dựa trên độ dài Audio và Zoom"""
         total_width = int((self.duration_ms / 1000.0) * self.pixels_per_second)
@@ -222,32 +259,15 @@ class WaveformView(QWidget):
             painter.setPen(QPen(QColor(Theme.CYAN), 2))
             painter.drawRoundedRect(selected_rect, 3, 3)
             
-            # Draw Floating Tooltip for Waveform
-            start_ms, end_ms = self._selected_range_ms
-            dur = int(end_ms - start_ms)
-            tt_text = f"{start_ms/1000:.3f}s - {end_ms/1000:.3f}s ({dur}ms)"
-            from PySide6.QtGui import QFont
-            painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
-            tt_fm = painter.fontMetrics()
-            tt_width = tt_fm.horizontalAdvance(tt_text) + 12
-            
-            # Position at top-left of the selected range, inside the view
-            tt_x = selected_rect.left()
-            tt_y = 5
-            
-            # Adjust if tooltip goes out of bounds
-            if tt_x + tt_width > self.width():
-                tt_x = self.width() - tt_width
-            if tt_x < 0:
-                tt_x = 0
-                
-            tt_rect = QRect(tt_x, tt_y, tt_width, 18)
-            
-            # Draw Badge
-            painter.setRenderHint(QPainter.Antialiasing, True)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(Theme.SURFACE_ELEVATED))
-            painter.drawRoundedRect(tt_rect, 4, 4)
-            
-            painter.setPen(QColor(Theme.CYAN))
-            painter.drawText(tt_rect, Qt.AlignCenter, tt_text)
+            # Draw Floating Tooltip for Waveform strictly inside selected_rect
+            painter.setFont(Theme.mono_font(8, bold=True))
+            badge = self._compute_selection_badge_layout(selected_rect, painter.fontMetrics())
+            if badge is not None:
+                tt_rect, tt_text = badge
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(12, 13, 16, 220))
+                painter.drawRoundedRect(tt_rect, 4, 4)
+
+                painter.setPen(QColor(Theme.CYAN))
+                painter.drawText(tt_rect, Qt.AlignCenter, tt_text)

@@ -8,24 +8,23 @@ if exist ".env" (
     )
 )
 
-REM Priority 1: Use Python inside suite .venv
-if exist ".venv\Scripts\python.exe" (
-    set "PYTHON_EXE=.venv\Scripts\python.exe"
-) else if exist "..\ai-subtitle-studio\.venv\Scripts\python.exe" (
-    echo [INFO] Suite .venv not found. Using .venv from ai-subtitle-studio...
-    set "PYTHON_EXE=..\ai-subtitle-studio\.venv\Scripts\python.exe"
+REM Priority 1: Use windowless pythonw.exe inside suite .venv (no console window)
+set "PYTHONW_EXE="
+if exist ".venv\Scripts\pythonw.exe" (
+    set "PYTHONW_EXE=.venv\Scripts\pythonw.exe"
+) else if exist "..\ai-subtitle-studio\.venv\Scripts\pythonw.exe" (
+    set "PYTHONW_EXE=..\ai-subtitle-studio\.venv\Scripts\pythonw.exe"
 ) else (
-    set "PYTHON_EXE=python"
+    for /f "delims=" %%I in ('where pythonw.exe 2^>nul') do (
+        if not defined PYTHONW_EXE set "PYTHONW_EXE=%%I"
+    )
 )
 
-REM Validate Python environment
-"%PYTHON_EXE%" -c "import PySide6" >nul 2>&1
-if %ERRORLEVEL% neq 0 (
+if not defined PYTHONW_EXE (
     echo.
     echo =======================================================================
     echo  [ENVIRONMENT ERROR]
-    echo  Could not find a valid Python environment with PySide6.
-    echo  Target Python: "%PYTHON_EXE%"
+    echo  Could not find pythonw.exe for AI Subtitle Suite.
     echo.
     echo  Resolution:
     echo  1. Ensure .venv exists at: %~dp0.venv
@@ -36,11 +35,5 @@ if %ERRORLEVEL% neq 0 (
     exit /b 1
 )
 
-echo Starting AI Subtitle Suite...
-"%PYTHON_EXE%" main.py %*
-
-if %ERRORLEVEL% neq 0 (
-    echo.
-    echo [ERROR] Application exited with error code %ERRORLEVEL%.
-    pause
-)
+start "" "%PYTHONW_EXE%" "%~dp0main.py" %*
+exit /b 0

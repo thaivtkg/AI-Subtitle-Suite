@@ -54,7 +54,7 @@ class TimeRuler(QWidget):
 
         # 1. Vẽ nền Ruler
         rect = event.rect()
-        painter.fillRect(rect, QColor(Theme.SURFACE_ELEVATED))
+        painter.fillRect(rect, QColor(Theme.SURFACE))
         
         # Vẽ viền dưới phân cách
         painter.setPen(QPen(QColor(Theme.BORDER), 1))
@@ -85,11 +85,10 @@ class TimeRuler(QWidget):
         # Làm tròn thời gian bắt đầu vẽ về bội số của interval_sec
         first_tick_sec = (int(start_time_sec // interval_sec)) * interval_sec
 
-        # Cấu hình cọ vẽ
-        font = QFont("Segoe UI", 8)
-        painter.setFont(font)
-        text_pen = QPen(QColor(Theme.TEXT_SECONDARY))
-        tick_pen = QPen(QColor(Theme.BORDER))
+        # Cấu hình cọ vẽ (Tabular monospace cho mốc thời gian)
+        painter.setFont(Theme.mono_font(8))
+        text_pen = QPen(QColor(Theme.TEXT_MUTED))
+        tick_pen = QPen(QColor(Theme.BORDER_MUTED))
 
         # 2. Vòng lặp vẽ vạch và chữ
         current_sec = first_tick_sec

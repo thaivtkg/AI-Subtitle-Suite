@@ -43,8 +43,8 @@ class HardsubConfirmDialog(QDialog):
         container_layout.setSpacing(15)
 
         # Tiêu đề
-        title = QLabel("🎬 Xác nhận Hardsub")
-        title.setStyleSheet(f"background: transparent; color: {Theme.CYAN}; font-size: 16px; font-weight: bold; border: none;")
+        title = QLabel("Xác nhận Hardsub")
+        title.setStyleSheet(f"background: transparent; color: {Theme.CYAN}; font-size: 16px; font-weight: 600; border: none;")
         container_layout.addWidget(title)
 
         # Nội dung thông báo
@@ -83,29 +83,32 @@ class HardsubConfirmDialog(QDialog):
         btn_skip.clicked.connect(self.choose_skip)
 
         # 2. Nút Chỉnh sửa (Secondary)
-        btn_edit = QPushButton("📝 Chỉnh sửa")
+        btn_edit = QPushButton("Chỉnh sửa")
         btn_edit.setCursor(Qt.PointingHandCursor)
         btn_edit.setStyleSheet(f"""
             QPushButton {{
-                background-color: {Theme.SURFACE_SOFT}; color: {Theme.CYAN}; 
-                font-weight: bold; border-radius: 6px; padding: 8px 16px; border: 1px solid {Theme.CYAN};
+                background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.CYAN}; 
+                font-weight: 600; border-radius: 8px; padding: 8px 16px; border: 1px solid {Theme.CYAN};
             }}
             QPushButton:hover {{ 
-                background-color: {Theme.CYAN}; color: #0D111A; 
+                background-color: {Theme.CYAN}; color: {Theme.BG_APP}; 
             }}
         """)
         btn_edit.clicked.connect(self.choose_edit)
 
         # 3. Nút Hardsub (Primary - Nổi bật nhất)
-        btn_hardsub = QPushButton("✅ Chèn Hardsub")
+        btn_hardsub = QPushButton("Chèn Hardsub")
         btn_hardsub.setCursor(Qt.PointingHandCursor)
         btn_hardsub.setStyleSheet(f"""
             QPushButton {{
-                background: {Theme.PRIMARY_GRADIENT};
-                color: #FFFFFF; font-weight: bold; border-radius: 6px; padding: 8px 16px; border: none;
+                background: {Theme.PRIMARY_PURPLE};
+                color: #FFFFFF; font-weight: 600; border-radius: 8px; padding: 8px 16px; border: none;
             }}
             QPushButton:hover {{
-                background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0, stop: 0 #A78BFA, stop: 1 #F472B6);
+                background: {Theme.PRIMARY_HOVER};
+            }}
+            QPushButton:pressed {{
+                background: {Theme.PRIMARY_PRESSED};
             }}
         """)
         btn_hardsub.clicked.connect(self.choose_hardsub)

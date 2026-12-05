@@ -1,4 +1,5 @@
 import errno
+import os
 import shutil
 import stat
 from pathlib import Path
@@ -20,19 +21,31 @@ class ModelManager:
     }
 
     SPECIALIZED_MODELS = {
-        "kotoba-whisper-v2.0": {
-            "repo_id": "kotoba-tech/kotoba-whisper-v2.0-faster",
-            "weight": "1.5 GB",
+        "kotoba-whisper-v2.1": {
+            "repo_id": "enet45/faster-kotoba-whisper-v2.1",
+            "weight": "1.45 GB",
             "language": "ja",
-            "label": "kotoba-v2.0 [JA]",
-        },
-        "kotoba-whisper-v2.2": {
-            "repo_id": "RoachLin/kotoba-whisper-v2.2-faster",
-            "weight": "1.5 GB",
-            "language": "ja",
-            "label": "kotoba-v2.2 [JA]",
+            "label": "kotoba-v2.1 [JA]",
+            "gated": True,
         },
     }
+
+    @staticmethod
+    def get_hf_token() -> str | None:
+        """Lấy HuggingFace token từ biến môi trường (HF_TOKEN) hoặc cache của huggingface-cli login."""
+        env_token = (
+            os.environ.get("HF_TOKEN")
+            or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+            or ""
+        ).strip()
+        if env_token:
+            return env_token
+        try:
+            from huggingface_hub import get_token
+            cached = (get_token() or "").strip()
+            return cached or None
+        except Exception:
+            return None
 
     @classmethod
     def resolve_repo_id(cls, model_size: str) -> str:
@@ -192,15 +205,39 @@ class ModelManager:
         except Exception:
             pass
 
-    @staticmethod
-    def download_model_sync(model_size: str):
+    @classmethod
+    def download_model_sync(cls, model_size: str):
         """[BLOCKER 1 FIX] Download API - Tải model trực tiếp qua HuggingFace"""
         from faster_whisper import download_model
         # Tải và lưu vào đúng models_dir theo kiến trúc S7.2
-        models_dir = ModelManager.prepare_models_storage("download model")
-        ModelManager.ensure_windows_hf_no_symlink()
-        repo_or_size = ModelManager.resolve_repo_id(model_size)
-        download_model(repo_or_size, cache_dir=str(models_dir))
+        models_dir = cls.prepare_models_storage("download model")
+        cls.ensure_windows_hf_no_symlink()
+        repo_or_size = cls.resolve_repo_id(model_size)
+        spec = cls.SPECIALIZED_MODELS.get(model_size)
+        is_gated = bool(spec and spec.get("gated"))
+        token = cls.get_hf_token()
+        if is_gated and not token:
+            raise RuntimeError(
+                f"Model '{model_size}' ({repo_or_size}) yêu cầu xác thực HuggingFace (repo gated).\n"
+                f"1. Mở https://huggingface.co/{repo_or_size} và bấm Agree / Access repository.\n"
+                f"2. Lưu token bằng lệnh: setx HF_TOKEN \"hf_xxx\" (rồi mở lại app) "
+                f"hoặc chạy .venv\\Scripts\\python.exe -c \"from huggingface_hub import login; login()\".\n"
+                f"Hoặc chép thư mục model tải thủ công vào: {models_dir / model_size}"
+            )
+        kwargs = {"cache_dir": str(models_dir)}
+        if is_gated and token:
+            kwargs["use_auth_token"] = token
+        try:
+            download_model(repo_or_size, **kwargs)
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            if is_gated and any(k in err_lower for k in ("401", "403", "gated", "unauthorized", "forbidden", "access")):
+                raise RuntimeError(
+                    f"Không có quyền tải model gated '{model_size}' ({repo_or_size}).\n"
+                    f"Hãy kiểm tra bạn đã bấm Agree tại https://huggingface.co/{repo_or_size} "
+                    f"và `HF_TOKEN` / `huggingface-cli login` còn hiệu lực.\nChi tiết: {exc}"
+                ) from exc
+            raise
 
     @staticmethod
     def delete_model(model_size: str) -> bool:

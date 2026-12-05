@@ -5,7 +5,7 @@ import re
 
 import html
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QWidget,
     QCheckBox,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.theme import Theme
+from ui.widgets.icons import get_icon
 
 
 MAX_ACTIVITY_LOG_ENTRIES = 2000
@@ -242,9 +243,15 @@ class ActivityLogView(QFrame):
         header.setSpacing(6)
         header.setAlignment(Qt.AlignVCenter)
         
-        title = QLabel("📋 Activity Stream")
+        title_icon = QLabel()
+        title_icon.setPixmap(get_icon("list", Theme.TEXT_SECONDARY, 14).pixmap(QSize(14, 14)))
+        title_icon.setFixedSize(16, 26)
+        title_icon.setAlignment(Qt.AlignCenter)
+        header.addWidget(title_icon)
+
+        title = QLabel("Activity Stream")
         title.setStyleSheet(
-            f"font-weight: bold; font-size: 12px; color: {Theme.TEXT_MUTED}; border: none;"
+            f"font-weight: bold; font-size: 12px; color: {Theme.TEXT_SECONDARY}; border: none;"
         )
         title.setFixedHeight(26)
         title.setMinimumWidth(title.sizeHint().width())

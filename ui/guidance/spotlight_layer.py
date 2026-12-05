@@ -33,7 +33,10 @@ class BorderWidget(QWidget):
     def __init__(self, parent: QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setStyleSheet("border: 2px solid #007bff; border-radius: 4px; background: transparent;")
+        from ui.widgets.design_tokens import ColorToken
+        self.setStyleSheet(
+            f"border: 2px solid {ColorToken.ACCENT}; border-radius: 6px; background: transparent;"
+        )
         self.hide()
 
 

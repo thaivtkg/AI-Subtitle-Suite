@@ -17,6 +17,7 @@ from core.asr.TimingBatchWorker import TimingBatchWorker
 class TimingBatchService(QObject):
     progress_signal = Signal(int, str)
     log_signal = Signal(str)
+    segment_streamed_signal = Signal(dict)
     batch_completed_signal = Signal(int, int)
     timing_finished_signal = Signal()
     error_signal = Signal(str)
@@ -59,7 +60,7 @@ class TimingBatchService(QObject):
         for vad_field in (
             "vad_preset", "vad_threshold", "vad_speech_pad_ms",
             "vad_max_speech_duration_s", "min_speech_duration_ms",
-            "condition_on_previous_text",
+            "condition_on_previous_text", "moan_filter",
         ):
             if getattr(checkpoint, vad_field, None) is not None:
                 settings[vad_field] = getattr(checkpoint, vad_field)
@@ -96,6 +97,10 @@ class TimingBatchService(QObject):
                 result[extra_text_field] = str(settings.get(extra_text_field) or "")
         if "speech_filter" in settings:
             result["speech_filter"] = bool(settings["speech_filter"])
+        if "moan_filter" in settings and settings["moan_filter"] is not None:
+            result["moan_filter"] = bool(settings["moan_filter"])
+        elif getattr(defaults, "moan_filter", False):
+            result["moan_filter"] = True
         if "condition_on_previous_text" in settings and settings["condition_on_previous_text"] is not None:
             result["condition_on_previous_text"] = bool(settings["condition_on_previous_text"])
         elif hasattr(defaults, "condition_on_previous_text"):
@@ -292,6 +297,7 @@ class TimingBatchService(QObject):
             "vad_max_speech_duration_s",
             "min_speech_duration_ms",
             "condition_on_previous_text",
+            "moan_filter",
         )
         for key in override_keys:
             if key in caller_settings and caller_settings[key] is not None:
@@ -450,34 +456,34 @@ class TimingBatchService(QObject):
         self._pending_terminal_state = None
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
-            project = self.project_service.current_project
-            if project:
-                project.state.timing.status = "IDLE"
-                
-                # Đánh dấu Cancelled vào checkpoint
-                checkpoint = self.project_service.load_timing_checkpoint()
-                if checkpoint and checkpoint.active_batch:
-                    checkpoint.active_batch["status"] = "CANCELLED"
-                    self.project_service.save_timing_checkpoint(checkpoint)
-                    
-                self.project_service.mark_dirty()
-
             worker = self.worker
 
-            def _on_worker_finished():
-                try:
-                    worker.finished.disconnect(_on_worker_finished)
-                except (RuntimeError, TypeError):
-                    pass
+            def _finalize_cancel():
+                if hasattr(worker, "finished"):
+                    try:
+                        worker.finished.disconnect(_finalize_cancel)
+                    except (RuntimeError, TypeError, AttributeError):
+                        pass
                 if self.worker is worker:
                     self.worker = None
+                partial = list(getattr(worker, "streamed_segments", None) or [])
+                if partial:
+                    self._on_worker_finished(partial, False, cancelled=True)
+                    return
+                project = self.project_service.current_project
+                if project:
+                    project.state.timing.status = "IDLE"
+                    checkpoint = self.project_service.load_timing_checkpoint()
+                    if checkpoint and checkpoint.active_batch:
+                        checkpoint.active_batch["status"] = "CANCELLED"
+                        self.project_service.save_timing_checkpoint(checkpoint)
+                    self.project_service.mark_dirty()
                 self.state_changed_signal.emit("READY", "Đã hủy tiến trình.")
 
             if not worker.isRunning():
-                self.worker = None
-                self.state_changed_signal.emit("READY", "Đã hủy tiến trình.")
+                _finalize_cancel()
             else:
-                worker.finished.connect(_on_worker_finished)
+                worker.finished.connect(_finalize_cancel)
         else:
             self.worker = None
             self.state_changed_signal.emit("READY", "Đã hủy tiến trình.")
@@ -552,6 +558,7 @@ class TimingBatchService(QObject):
             min_speech_duration_ms=settings.get("min_speech_duration_ms", None) or 120,
             start_segment_index=start_segment_index,
             speech_filter=bool(settings.get("speech_filter", True)),
+            moan_filter=bool(settings.get("moan_filter", False)),
             initial_prompt=req_initial_prompt,
             hotwords=req_hotwords,
             patience=settings.get("patience", 1.5),
@@ -562,6 +569,7 @@ class TimingBatchService(QObject):
         self.worker = TimingBatchWorker(request)
         self.worker.progress_signal.connect(self.progress_signal.emit)
         self.worker.log_signal.connect(self.log_signal.emit)
+        self.worker.segment_streamed_signal.connect(self.segment_streamed_signal.emit)
         self.worker.finished_signal.connect(self._on_worker_finished)
         self.worker.error_signal.connect(self._on_worker_error)
         self.worker.effective_compute_signal.connect(
@@ -590,7 +598,7 @@ class TimingBatchService(QObject):
         self.error_signal.emit(err)
         self._emit_terminal_state("FAILED", "Lỗi xử lý AI. Vui lòng Retry Batch.")
 
-    def _on_worker_finished(self, new_segments: list, is_end_of_source: bool):
+    def _on_worker_finished(self, new_segments: list, is_end_of_source: bool, cancelled: bool = False):
         project = self.project_service.current_project
         timing_state = project.state.timing
         settings = self._current_settings or self._validate_settings({}, timing_state)
@@ -764,6 +772,11 @@ class TimingBatchService(QObject):
         if is_end_of_source:
             self.timing_finished_signal.emit()
             self._emit_terminal_state("COMPLETED", "Đã hoàn tất Timing toàn bộ Video!")
+        elif cancelled:
+            self._emit_terminal_state(
+                "READY",
+                f"Đã dừng — đã giữ lại {added_count} câu vừa tạo (Đến câu {timing_state.completed_until}).",
+            )
         else:
             self._emit_terminal_state("READY", f"Đã lưu Checkpoint (Đến câu {timing_state.completed_until}).")
 

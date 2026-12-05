@@ -260,7 +260,7 @@ import os
 import subprocess
 import wave
 import pytest
-from core.media.segment_audio_exporter import build_export_ffmpeg_cmd, export_merged_segments_audio, export_segment_audio, format_merged_audio_filename, format_segment_audio_filename
+from core.media.segment_audio_exporter import build_export_ffmpeg_cmd, export_merged_segments_audio, export_segment_audio, format_merged_audio_filename, format_segment_audio_filename, format_selected_export_basename
 from core.runtime.runtime_paths import RuntimePaths
 
 def _make_synthetic_stereo_48k_mp4(tmp_path) -> str:
@@ -289,6 +289,47 @@ def test_build_export_ffmpeg_cmd_preserves_original_audio_properties():
     assert 'libmp3lame' in mp3_cmd
     assert mp3_cmd.index('-ss') < mp3_cmd.index('-i')
 
+def test_build_export_ffmpeg_cmd_with_audio_filter_places_af_before_codec():
+    filt = 'highpass=f=80,acompressor=threshold=0.14'
+    wav_cmd = build_export_ffmpeg_cmd('ffmpeg', 'in.mp4', 1000, 2500, 'out.wav', 'wav', audio_filter=filt)
+    assert '-ar' not in wav_cmd
+    assert '-ac' not in wav_cmd
+    af_idx = wav_cmd.index('-af')
+    ca_idx = wav_cmd.index('-c:a')
+    assert wav_cmd[af_idx + 1] == filt
+    assert af_idx + 2 == ca_idx
+
+    mp3_cmd = build_export_ffmpeg_cmd('ffmpeg', 'in.mp4', 10500, 12000, 'out.mp3', 'mp3', audio_filter=f'  {filt}  ')
+    af_idx_m = mp3_cmd.index('-af')
+    ca_idx_m = mp3_cmd.index('-c:a')
+    assert mp3_cmd[af_idx_m + 1] == filt
+    assert af_idx_m + 2 == ca_idx_m
+
+    blank_cmd = build_export_ffmpeg_cmd('ffmpeg', 'in.mp4', 1000, 2500, 'out.wav', 'wav', audio_filter='   ')
+    assert '-af' not in blank_cmd
+
+def test_export_merged_segments_audio_forwards_audio_filter(tmp_path, monkeypatch):
+    video_path = _make_synthetic_stereo_48k_mp4(tmp_path)
+    filt = 'highpass=f=80,lowpass=f=8000'
+    captured_filters = []
+    real_export = export_segment_audio
+
+    def _spy_export(*args, **kwargs):
+        captured_filters.append(kwargs.get('audio_filter'))
+        return real_export(*args, **kwargs)
+
+    monkeypatch.setattr('core.media.segment_audio_exporter.export_segment_audio', _spy_export)
+    merged_wav = str(tmp_path / 'merged_filtered.wav')
+    export_merged_segments_audio(
+        video_path,
+        [(3, 2200, 3000), (1, 1000, 1800)],
+        merged_wav,
+        audio_format='wav',
+        audio_filter=filt,
+    )
+    assert os.path.isfile(merged_wav)
+    assert captured_filters == [filt, filt]
+
 def test_build_export_ffmpeg_cmd_rejects_invalid_range_and_format():
     with pytest.raises(ValueError):
         build_export_ffmpeg_cmd('ffmpeg', 'in.mp4', 3000, 3000, 'out.wav', 'wav')
@@ -315,8 +356,19 @@ def test_export_segment_audio_missing_video_raises(tmp_path):
         export_segment_audio(str(tmp_path / 'missing.mp4'), 0, 1000, str(tmp_path / 'out.wav'))
 
 def test_format_merged_audio_filename_orders_by_stt():
-    assert format_merged_audio_filename([12, 3, 7], 'wav') == 'merged_0003-0012_3segs.wav'
-    assert format_merged_audio_filename([5, 2], 'MP3') == 'merged_0002-0005_2segs.mp3'
+    assert format_merged_audio_filename([12, 3, 7], 'wav') == '3-12.wav'
+    assert format_merged_audio_filename([5, 2], 'MP3') == '2-5.mp3'
+    assert format_merged_audio_filename([10, 1], 'wav', prefix='warning') == 'warning_1-10.wav'
+    assert format_merged_audio_filename([7], 'mp3', prefix='warning') == 'warning_7.mp3'
+
+
+def test_format_selected_export_basename_single_and_merged():
+    assert format_selected_export_basename([12]) == '12'
+    assert format_selected_export_basename([12, 3, 7]) == '3-12'
+    assert format_selected_export_basename([12], prefix='warning') == 'warning_12'
+    assert format_selected_export_basename([1, 10], prefix='warning') == 'warning_1-10'
+    with pytest.raises(ValueError):
+        format_selected_export_basename([])
 
 def test_export_merged_segments_audio_sorts_by_stt_and_preserves_stereo_48k(tmp_path):
     video_path = _make_synthetic_stereo_48k_mp4(tmp_path)
@@ -354,6 +406,185 @@ def test_export_merged_segments_audio_sorts_by_stt_and_preserves_stereo_48k(tmp_
     export_merged_segments_audio(video_path, [(5, 3200, 4400), (2, 2100, 3100)], merged_mp3, audio_format='mp3')
     assert os.path.isfile(merged_mp3)
     assert os.path.getsize(merged_mp3) > 1500
+
+
+def test_export_merged_segments_audio_transition_tick_embeds_audible_pulse_and_keeps_duration(tmp_path):
+    ffmpeg_exe = RuntimePaths.get_ffmpeg_exe()
+    silent_mp4 = str(tmp_path / 'silent_48k_stereo.mp4')
+    cmd = [
+        ffmpeg_exe, '-y', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+        '-f', 'lavfi', '-i', 'color=c=black:s=64x64:d=3',
+        '-ac', '2', '-ar', '48000', '-c:v', 'libx264', '-t', '3', '-c:a', 'aac',
+        silent_mp4,
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=creationflags, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+
+    segs = [(1, 0, 500), (2, 1000, 1500)]
+
+    silent_gap_wav = str(tmp_path / 'merged_silent_gap.wav')
+    export_merged_segments_audio(
+        silent_mp4, segs, silent_gap_wav, audio_format='wav', gap_ms=400, transition_tick=False
+    )
+    with wave.open(silent_gap_wav, 'rb') as wf:
+        ch = wf.getnchannels()
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    silent_samples = array.array('h')
+    silent_samples.frombytes(raw)
+    mid_start = int(0.55 * sr * ch)
+    mid_end = int(0.85 * sr * ch)
+    assert max(abs(v) for v in silent_samples[mid_start:mid_end]) == 0
+
+    tick_gap_wav = str(tmp_path / 'merged_tick_gap.wav')
+    export_merged_segments_audio(
+        silent_mp4, segs, tick_gap_wav, audio_format='wav', gap_ms=400, transition_tick=True
+    )
+    with wave.open(tick_gap_wav, 'rb') as wf:
+        ch = wf.getnchannels()
+        sr = wf.getframerate()
+        nframes = wf.getnframes()
+        raw = wf.readframes(nframes)
+        dur_s = nframes / float(sr)
+    assert 1.30 <= dur_s <= 1.50
+    tick_samples = array.array('h')
+    tick_samples.frombytes(raw)
+    tick_mid_peak = max(abs(v) for v in tick_samples[int(0.55 * sr * ch):int(0.85 * sr * ch)])
+    assert 4000 <= tick_mid_peak <= 25000
+    assert max(abs(v) for v in tick_samples[int(0.51 * sr * ch):int(0.60 * sr * ch)]) == 0
+    assert max(abs(v) for v in tick_samples[int(0.80 * sr * ch):int(0.89 * sr * ch)]) == 0
+
+    tick_zero_gap_wav = str(tmp_path / 'merged_tick_zero_gap.wav')
+    export_merged_segments_audio(
+        silent_mp4, segs, tick_zero_gap_wav, audio_format='wav', gap_ms=0, transition_tick=True
+    )
+    with wave.open(tick_zero_gap_wav, 'rb') as wf:
+        ch = wf.getnchannels()
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    zero_samples = array.array('h')
+    zero_samples.frombytes(raw)
+    assert max(abs(v) for v in zero_samples[int(0.45 * sr * ch):int(0.60 * sr * ch)]) >= 4000
+
+
+def test_continuous_context_gap_export_criteria(tmp_path):
+    import wave
+    from pathlib import Path
+    from core.media.gap_export_helper import (
+        GapBlock,
+        build_continuous_gap_blocks,
+        export_smart_gap_audio_and_map,
+        format_gap_map_v2_text,
+    )
+    from ui.Gui import MainWindow
+
+    ffmpeg_exe = RuntimePaths.get_ffmpeg_exe()
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    def _make_tone_mp4(name: str, dur_s: int) -> str:
+        mp4 = str(tmp_path / name)
+        cmd = [
+            ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={dur_s}",
+            "-f", "lavfi", "-i", f"color=c=black:s=64x64:d={dur_s}",
+            "-ac", "2", "-ar", "48000", "-c:v", "libx264", "-t", str(dur_s), "-c:a", "aac",
+            mp4,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=creationflags, timeout=45)
+        assert proc.returncode == 0, proc.stderr
+        return mp4
+
+    mp4_25 = _make_tone_mp4("ctx_25s.mp4", 25)
+    mp4_82 = _make_tone_mp4("ctx_82s.mp4", 82)
+
+    # Criterion 1: 1 short 12s gap (#1 -> #2, +-1s -> 14s <= 60s, 1 block) -> renamed _@T0, NO _map.txt
+    out_short = str(tmp_path / "gap_1-2.wav")
+    res_wav, res_map = export_smart_gap_audio_and_map(
+        mp4_25, [(1, 2, 5000, 17000)], out_short, audio_format="wav"
+    )
+    assert res_map == ""
+    assert res_wav == str(tmp_path / "gap_1-2_@00-00-04-000.wav")
+    assert Path(res_wav).is_file()
+    assert not (tmp_path / "gap_1-2_map.txt").exists()
+    assert not (tmp_path / "gap_1-2_@00-00-04-000_map.txt").exists()
+    with wave.open(res_wav, "rb") as wf:
+        dur_s = wf.getnframes() / float(wf.getframerate())
+        assert 13.8 <= dur_s <= 14.2
+
+    # Criterion 2: 1 long 75s gap (> 60s) -> 1 single unsplit block (NOT 8s split), creates V2 _map.txt
+    out_long = str(tmp_path / "gap_1-2_long.wav")
+    res_wav_l, res_map_l = export_smart_gap_audio_and_map(
+        mp4_82, [(1, 2, 2000, 77000)], out_long, audio_format="wav"
+    )
+    assert res_wav_l == out_long
+    assert res_map_l == str(tmp_path / "gap_1-2_long_map.txt")
+    assert Path(res_map_l).is_file()
+    map_l_txt = Path(res_map_l).read_text(encoding="utf-8")
+    assert "# GAP MAP V2 | mode=continuous_context | context=1000ms | sep=0ms | tick=false | fade=0ms" in map_l_txt
+    assert "[B01]" in map_l_txt and "[B02]" not in map_l_txt
+    assert "VIDEO_START: 00:00:01,000" in map_l_txt
+    assert "VIDEO_END:   00:01:18,000" in map_l_txt
+    assert "  - #1 -> #2 | 00:00:02,000 --> 00:01:17,000" in map_l_txt
+
+    # Criterion 3: 2 gaps separated by short 700ms sub -> +-1s contexts overlap & merge into 1 continuous block
+    merged_blocks = build_continuous_gap_blocks([(1, 2, 2000, 6000), (2, 3, 6700, 12000)])
+    assert len(merged_blocks) == 1
+    b0 = merged_blocks[0]
+    assert (b0.code, b0.video_start_ms, b0.video_end_ms) == ("B01", 1000, 13000)
+    assert b0.core_gaps == [(1, 2, 2000, 6000), (2, 3, 6700, 12000)]
+
+    out_merged = str(tmp_path / "gap_merged_ctx.wav")
+    res_wav_m, res_map_m = export_smart_gap_audio_and_map(
+        mp4_25, [(1, 2, 2000, 6000), (2, 3, 6700, 12000)], out_merged, audio_format="wav"
+    )
+    assert res_map_m == ""
+    assert res_wav_m == str(tmp_path / "gap_merged_ctx_@00-00-01-000.wav")
+    with wave.open(res_wav_m, "rb") as wf:
+        dur_m = wf.getnframes() / float(wf.getframerate())
+        assert 11.8 <= dur_m <= 12.2  # 1s..13s once, no duplicated overlap audio
+
+    # Criterion 4: 2 gaps separated by 5s sub -> 2 blocks joined by 500ms pure silence (NO tick), V2 map
+    out_two = str(tmp_path / "gap_two_blocks.wav")
+    res_wav_2, res_map_2 = export_smart_gap_audio_and_map(
+        mp4_25, [(1, 2, 2000, 5000), (2, 3, 10000, 14000)], out_two, audio_format="wav"
+    )
+    assert res_wav_2 == out_two
+    assert res_map_2 == str(tmp_path / "gap_two_blocks_map.txt")
+    map_2_txt = Path(res_map_2).read_text(encoding="utf-8")
+    assert "# GAP MAP V2 | mode=continuous_context | context=1000ms | sep=500ms | tick=false | fade=0ms" in map_2_txt
+    assert "[B01]" in map_2_txt and "[B02]" in map_2_txt
+    assert "VIDEO_START: 00:00:01,000" in map_2_txt
+    assert "VIDEO_END:   00:00:06,000" in map_2_txt
+    assert "VIDEO_START: 00:00:09,000" in map_2_txt
+    assert "VIDEO_END:   00:00:15,000" in map_2_txt
+    assert "  - #1 -> #2 | 00:00:02,000 --> 00:00:05,000" in map_2_txt
+    assert "  - #2 -> #3 | 00:00:10,000 --> 00:00:14,000" in map_2_txt
+    with wave.open(res_wav_2, "rb") as wf:
+        ch = wf.getnchannels()
+        sr_out = wf.getframerate()
+        nframes = wf.getnframes()
+        dur_2 = nframes / float(sr_out)
+        # B01 = 5.0s + 0.5s silence + B02 = 6.0s -> ~11.5s
+        assert 11.3 <= dur_2 <= 11.7
+        raw_out = wf.readframes(nframes)
+    out_samples = array.array("h")
+    out_samples.frombytes(raw_out)
+    # Separator window [5.05s..5.45s] MUST be pure silence (0 amplitude, NO tick!)
+    sep_win = out_samples[int(5.05 * sr_out * ch) : int(5.45 * sr_out * ch)]
+    assert max(abs(v) for v in sep_win) == 0
+
+    # Criterion 5: Overlapping input subtitles never yield negative or fake gaps
+    overlapping = [
+        (1, 1000, 5000, "a", []),
+        (2, 3000, 4000, "b", []),
+        (3, 4500, 6000, "c", []),
+        (4, 8000, 9000, "d", []),
+    ]
+    spans = MainWindow._collect_inter_segment_gap_spans(overlapping)
+    assert spans == [(3, 4, 6000, 8000)]
+    assert all(end_ms > start_ms for _p, _n, start_ms, end_ms in spans)
 
 
 # ============================================================================

@@ -8,6 +8,9 @@ from PySide6.QtWidgets import (
     QLabel, QSlider, QStyle, QApplication, QFrame
 )
 
+from ui.theme import Theme
+from ui.widgets.icons import get_icon
+
 def format_time_ms(ms: int) -> str:
     total_seconds = max(0, ms) // 1000
     minutes = total_seconds // 60
@@ -40,12 +43,12 @@ class PiPPlayerWindow(QWidget):
         self._init_ui()
 
     def _init_ui(self):
-        self.setStyleSheet("""
-            QWidget {
-                background-color: #0B1120;
-                color: #F8FAFC;
-                font-family: 'Segoe UI', -apple-system, sans-serif;
-            }
+        self.setStyleSheet(f"""
+            QWidget {{
+                background-color: {Theme.BG_APP};
+                color: {Theme.TEXT_PRIMARY};
+                font-family: {Theme.FONT_FAMILY};
+            }}
         """)
 
         layout = QVBoxLayout(self)
@@ -60,7 +63,7 @@ class PiPPlayerWindow(QWidget):
 
         # 2. Controls Panel
         controls_container = QWidget()
-        controls_container.setStyleSheet("background-color: #0F172A; border-top: 1px solid #1E293B;")
+        controls_container.setStyleSheet(f"background-color: {Theme.SURFACE}; border-top: 1px solid {Theme.BORDER};")
         controls_layout = QVBoxLayout(controls_container)
         controls_layout.setContentsMargins(10, 6, 10, 8)
         controls_layout.setSpacing(6)
@@ -68,18 +71,18 @@ class PiPPlayerWindow(QWidget):
         # 2a. Seek Slider
         self.slider_seek = QSlider(Qt.Horizontal)
         self.slider_seek.setRange(0, 0)
-        self.slider_seek.setStyleSheet("""
-            QSlider::groove:horizontal { 
-                background: #1E293B; height: 4px; border-radius: 2px; 
-            }
-            QSlider::sub-page:horizontal { 
-                background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0, stop: 0 #38BDF8, stop: 1 #818CF8); 
+        self.slider_seek.setStyleSheet(f"""
+            QSlider::groove:horizontal {{ 
+                background: {Theme.SURFACE_SOFT}; height: 4px; border-radius: 2px; 
+            }}
+            QSlider::sub-page:horizontal {{ 
+                background: {Theme.CYAN}; 
                 border-radius: 2px; 
-            }
-            QSlider::handle:horizontal { 
-                background: #F8FAFC; width: 12px; margin: -4px 0; border-radius: 6px; 
-            }
-            QSlider::handle:horizontal:hover { background: #38BDF8; }
+            }}
+            QSlider::handle:horizontal {{ 
+                background: {Theme.TEXT_PRIMARY}; width: 12px; margin: -4px 0; border-radius: 6px; 
+            }}
+            QSlider::handle:horizontal:hover {{ background: {Theme.CYAN}; }}
         """)
         self.slider_seek.sliderMoved.connect(self._on_slider_moved)
         controls_layout.addWidget(self.slider_seek)
@@ -91,48 +94,60 @@ class PiPPlayerWindow(QWidget):
 
         # Play/Pause
         self.btn_play = QPushButton()
-        self.btn_play.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+        self.btn_play.setIcon(get_icon("play", "#FFFFFF", 14))
+        self.btn_play.setIconSize(QSize(14, 14))
         self.btn_play.setFixedSize(28, 28)
-        self.btn_play.setStyleSheet("""
-            QPushButton { 
-                background: #1E293B; 
-                border: 1px solid #334155; 
-                border-radius: 14px; 
-            }
-            QPushButton:hover { background: #334155; }
-            QPushButton:pressed { background: #38BDF8; }
+        self.btn_play.setCursor(Qt.PointingHandCursor)
+        self.btn_play.setStyleSheet(f"""
+            QPushButton {{ 
+                background: {Theme.PRIMARY_PURPLE}; 
+                border: none; 
+                border-radius: 8px;
+                padding: 0px;
+                min-height: 0px;
+            }}
+            QPushButton:hover {{ background: {Theme.PRIMARY_HOVER}; }}
+            QPushButton:pressed {{ background: {Theme.PRIMARY_PRESSED}; }}
         """)
         self.btn_play.clicked.connect(self.play_pause_requested.emit)
         btn_bar.addWidget(self.btn_play)
 
-        # Timecode
+        # Timecode (Tabular Monospace)
         self.lbl_time = QLabel("00:00 / 00:00")
-        self.lbl_time.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 500;")
+        self.lbl_time.setFont(Theme.mono_font(9))
+        self.lbl_time.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; font-family: {Theme.FONT_MONO}; font-size: 11px; font-weight: 500;")
         btn_bar.addWidget(self.lbl_time)
 
         btn_bar.addStretch()
 
         # Always on top toggle
-        self.btn_pin = QPushButton("📌 Luôn nổi")
+        self.btn_pin = QPushButton("Luôn nổi")
+        self.btn_pin.setIcon(get_icon("pin", Theme.TEXT_SECONDARY, 13))
+        self.btn_pin.setIconSize(QSize(13, 13))
         self.btn_pin.setToolTip("Bật/Tắt chế độ ghim cửa sổ luôn nổi lên trên các ứng dụng khác")
-        self.btn_pin.setStyleSheet("background: #1E293B; color: #94A3B8; border: 1px solid #334155; border-radius: 4px; font-size: 11px; padding: 4px 8px;")
+        self.btn_pin.setStyleSheet(
+            f"background: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_SECONDARY}; "
+            f"border: 1px solid {Theme.BORDER_MUTED}; border-radius: 6px; font-size: 11px; padding: 4px 8px;"
+        )
         self.btn_pin.clicked.connect(lambda: self.toggle_always_on_top())
         btn_bar.addWidget(self.btn_pin)
 
         # Dock back to app
-        self.btn_dock = QPushButton("🗗 Gắn lại vào App")
+        self.btn_dock = QPushButton("Gắn lại vào App")
+        self.btn_dock.setIcon(get_icon("dock", "#FFFFFF", 13))
+        self.btn_dock.setIconSize(QSize(13, 13))
         self.btn_dock.setToolTip("Thu cửa sổ video trở lại khung làm việc chính của AI Subtitle Suite (Ctrl + P)")
-        self.btn_dock.setStyleSheet("""
-            QPushButton {
-                background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0, stop: 0 #0284C7, stop: 1 #2563EB);
+        self.btn_dock.setStyleSheet(f"""
+            QPushButton {{
+                background: {Theme.PRIMARY_PURPLE};
                 color: #FFFFFF;
                 border: none;
-                border-radius: 4px;
+                border-radius: 6px;
                 font-size: 11px;
                 font-weight: 600;
                 padding: 4px 10px;
-            }
-            QPushButton:hover { background: #0284C7; }
+            }}
+            QPushButton:hover {{ background: {Theme.PRIMARY_HOVER}; }}
         """)
         self.btn_dock.clicked.connect(self.dock_requested.emit)
         btn_bar.addWidget(self.btn_dock)
@@ -160,8 +175,8 @@ class PiPPlayerWindow(QWidget):
 
     def set_playing(self, is_playing: bool):
         self._is_playing = bool(is_playing)
-        icon_type = QStyle.SP_MediaPause if self._is_playing else QStyle.SP_MediaPlay
-        self.btn_play.setIcon(self.style().standardIcon(icon_type))
+        icon_name = "pause" if self._is_playing else "play"
+        self.btn_play.setIcon(get_icon(icon_name, "#FFFFFF", 14))
 
     def _on_slider_moved(self, pos: int):
         self._position_ms = pos
@@ -185,11 +200,19 @@ class PiPPlayerWindow(QWidget):
         )
         if self.is_always_on_top:
             flags |= Qt.WindowStaysOnTopHint
-            self.btn_pin.setText("📌 Đang nổi")
-            self.btn_pin.setStyleSheet("background: #0284C7; color: #FFFFFF; border: 1px solid #38BDF8; border-radius: 4px; font-size: 11px; padding: 4px 8px; font-weight: bold;")
+            self.btn_pin.setText("Đang nổi")
+            self.btn_pin.setIcon(get_icon("pin", Theme.CYAN, 13))
+            self.btn_pin.setStyleSheet(
+                f"background: rgba(56, 189, 248, 0.16); color: {Theme.CYAN}; "
+                f"border: 1px solid {Theme.CYAN}; border-radius: 6px; font-size: 11px; padding: 4px 8px; font-weight: 600;"
+            )
         else:
-            self.btn_pin.setText("📌 Luôn nổi")
-            self.btn_pin.setStyleSheet("background: #1E293B; color: #94A3B8; border: 1px solid #334155; border-radius: 4px; font-size: 11px; padding: 4px 8px;")
+            self.btn_pin.setText("Luôn nổi")
+            self.btn_pin.setIcon(get_icon("pin", Theme.TEXT_SECONDARY, 13))
+            self.btn_pin.setStyleSheet(
+                f"background: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_SECONDARY}; "
+                f"border: 1px solid {Theme.BORDER_MUTED}; border-radius: 6px; font-size: 11px; padding: 4px 8px;"
+            )
 
         was_visible = self.isVisible()
         geo = self.geometry()
@@ -230,13 +253,13 @@ class PiPWorkspacePlaceholderWidget(QFrame):
         self._init_ui()
 
     def _init_ui(self):
-        self.setStyleSheet("""
-            QFrame#pip_workspace_placeholder {
-                background-color: #0F172A;
-                border: 1.5px dashed #334155;
+        self.setStyleSheet(f"""
+            QFrame#pip_workspace_placeholder {{
+                background-color: {Theme.SURFACE};
+                border: 1.5px dashed {Theme.BORDER_MUTED};
                 border-radius: 10px;
-                font-family: 'Segoe UI', -apple-system, sans-serif;
-            }
+                font-family: {Theme.FONT_FAMILY};
+            }}
         """)
 
         layout = QVBoxLayout(self)
@@ -253,7 +276,7 @@ class PiPWorkspacePlaceholderWidget(QFrame):
         # 2. Tiêu đề trạng thái
         self.lbl_title = QLabel("CỬA SỔ XEM TRƯỚC VIDEO ĐANG TÁCH RỜI (PiP ACTIVE)")
         self.lbl_title.setAlignment(Qt.AlignCenter)
-        self.lbl_title.setStyleSheet("color: #38BDF8; font-size: 13px; font-weight: 700; letter-spacing: 0.5px; border: none; background: transparent;")
+        self.lbl_title.setStyleSheet(f"color: {Theme.CYAN}; font-size: 13px; font-weight: 700; letter-spacing: 0.5px; border: none; background: transparent;")
         layout.addWidget(self.lbl_title)
 
         # 3. Hướng dẫn & Lưu ý bố cục
@@ -263,30 +286,32 @@ class PiPWorkspacePlaceholderWidget(QFrame):
         )
         self.lbl_desc.setAlignment(Qt.AlignCenter)
         self.lbl_desc.setWordWrap(True)
-        self.lbl_desc.setStyleSheet("color: #94A3B8; font-size: 12px; line-height: 1.5; border: none; background: transparent; max-width: 480px;")
+        self.lbl_desc.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; font-size: 12px; line-height: 1.5; border: none; background: transparent; max-width: 480px;")
         layout.addWidget(self.lbl_desc)
 
         # 4. Nút bấm 1-click thu hồi video về App
-        self.btn_dock = QPushButton("🗗 Gắn video trở lại đây (Ctrl + P)")
+        self.btn_dock = QPushButton("Gắn video trở lại đây (Ctrl + P)")
         self.btn_dock.setObjectName("btn_dock_from_placeholder")
+        self.btn_dock.setIcon(get_icon("dock", "#FFFFFF", 14))
+        self.btn_dock.setIconSize(QSize(14, 14))
         self.btn_dock.setCursor(Qt.PointingHandCursor)
         self.btn_dock.setToolTip("Thu cửa sổ video trở lại khung làm việc chính (Ctrl + P)")
-        self.btn_dock.setStyleSheet("""
-            QPushButton#btn_dock_from_placeholder {
-                background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0, stop: 0 #0284C7, stop: 1 #2563EB);
+        self.btn_dock.setStyleSheet(f"""
+            QPushButton#btn_dock_from_placeholder {{
+                background: {Theme.PRIMARY_PURPLE};
                 color: #FFFFFF;
                 border: none;
                 border-radius: 6px;
                 font-size: 12px;
                 font-weight: 600;
                 padding: 8px 20px;
-            }
-            QPushButton#btn_dock_from_placeholder:hover {
-                background: #0284C7;
-            }
-            QPushButton#btn_dock_from_placeholder:pressed {
-                background: #0369A1;
-            }
+            }}
+            QPushButton#btn_dock_from_placeholder:hover {{
+                background: {Theme.PRIMARY_HOVER};
+            }}
+            QPushButton#btn_dock_from_placeholder:pressed {{
+                background: {Theme.PRIMARY_PRESSED};
+            }}
         """)
         self.btn_dock.clicked.connect(self.dock_requested.emit)
         layout.addWidget(self.btn_dock, alignment=Qt.AlignCenter)

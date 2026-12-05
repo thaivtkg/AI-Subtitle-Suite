@@ -31,6 +31,26 @@ CONVERSATIONAL_PARTICLES = {
     "ok", "oke", "okey", "alo", "bye", "ha", "wow", "haha", "hihi", "huhu",
 }
 
+# Các từ tiếng Việt thanh ngang thuần túy (không dấu, không trùng từ tiếng Anh thông dụng)
+VIETNAMESE_NGANG_WORDS = frozenset({
+    "ai", "anh", "bao", "ben", "buon", "cao", "chao", "chay", "chem", "chia",
+    "cho", "choi", "chua", "chung", "chuyen", "cua", "cung", "dau", "dem", "di",
+    "doi", "dua", "dung", "em", "gan", "ghet", "gia", "giao", "giua", "goi",
+    "hai", "han", "het", "hoa", "hoang", "hoi", "hom", "hon", "khai", "khen",
+    "khi", "khong", "khoi", "khung", "kia", "kieu", "lai", "lam", "lang", "lau",
+    "len", "lieu", "loai", "loi", "luc", "luon", "mai", "mang", "mau", "meo",
+    "minh", "moi", "mua", "muoi", "nam", "nang", "nao", "neu", "ngai", "ngang",
+    "ngay", "nghe", "nghi", "nghia", "ngoi", "ngon", "ngu", "ngung", "nguoi",
+    "nha", "nhanh", "nhau", "nhieu", "nhin", "nho", "nhu", "nhung", "noi", "nua",
+    "nuoc", "ong", "phai", "phut", "qua", "quay", "quen", "ra", "rang", "roi",
+    "sao", "sau", "sieu", "ta", "tai", "tao", "tay", "thang", "thao", "that",
+    "thay", "them", "theo", "thieu", "thit", "thoi", "thu", "thua", "thuong",
+    "tien", "toan", "toi", "tra", "trai", "tram", "trang", "trao", "tren", "trong",
+    "trua", "truoc", "tuan", "tui", "tung", "tuoi", "vao", "vay", "ve", "viec",
+    "vua", "vui", "xa", "xau", "xay", "xem", "xin", "xoay", "xong", "xuong",
+    "yeu",
+})
+
 
 def is_vietnamese_translated(text_or_segment: Union[dict, str, None]) -> bool:
     """
@@ -60,8 +80,9 @@ def is_vietnamese_translated(text_or_segment: Union[dict, str, None]) -> bool:
         return True
 
     # Đối chiếu với original_text nếu có: nếu text giống hệt text gốc nhận diện -> chưa dịch
+    orig = ""
     if isinstance(text_or_segment, dict):
-        orig = str(text_or_segment.get("original_text", "")).strip()
+        orig = str(text_or_segment.get("original_text") or "").strip()
         if orig and orig.lower() == text.lower():
             return False
 
@@ -71,17 +92,33 @@ def is_vietnamese_translated(text_or_segment: Union[dict, str, None]) -> bool:
         # Chứa các từ tiếng Anh (ví dụ: "what is this", "lord help my world", "you know")
         return False
 
+    # Nếu bản gốc là CJK/Cyrillic và bản dịch sang chữ Latinh không chứa stop-word tiếng Anh
+    if orig and (CJK_REGEX.search(orig) or CYRILLIC_REGEX.search(orig)):
+        return True
+
     # Các câu cảm thán ngắn quốc tế thông dụng được chấp nhận trong sub Việt: ok, alo, bye, wow...
     if words and words.issubset(CONVERSATIONAL_PARTICLES):
         return True
 
-    # Tên riêng Latinh ngắn viết hoa chữ cái đầu (vd: "Dark Lilith.", "Pure Mermaid") giữ nguyên trong sub Việt
-    raw_tokens = re.findall(r"[A-Za-z0-9]+", text)
-    if (
-        2 <= len(raw_tokens) <= 3
-        and all(tok[0].isupper() and tok.isalpha() for tok in raw_tokens)
-    ):
+    # Cụm từ tiếng Việt thanh ngang hoàn toàn không có dấu (vd: "Xem ra…", "Sao ta?", "Ai kia?")
+    if words and words.issubset(VIETNAMESE_NGANG_WORDS):
         return True
+
+    # Tên riêng Latinh ngắn viết hoa chữ cái đầu (vd: "Dark Lilith.", "Seikou Tenshi Wedding Rose…") giữ nguyên trong sub Việt
+    # Hoặc cụm ngắn kết hợp từ tiếng Việt thanh ngang + tên riêng viết hoa (vd: "Xem ra, Lilith!")
+    raw_tokens = re.findall(r"[A-Za-z0-9]+", text)
+    if 2 <= len(raw_tokens) <= 6:
+        if (
+            any(tok.lower() in VIETNAMESE_NGANG_WORDS for tok in raw_tokens)
+            and all(
+                tok.lower() in VIETNAMESE_NGANG_WORDS
+                or (tok[0].isupper() and tok.isalpha())
+                for tok in raw_tokens
+            )
+        ):
+            return True
+        if all(tok[0].isupper() and tok.isalpha() for tok in raw_tokens):
+            return True
 
     # Mặc định: Nếu là câu dài hoàn toàn không có dấu tiếng Việt nào -> Coi là chưa dịch
     return len(words) <= 1

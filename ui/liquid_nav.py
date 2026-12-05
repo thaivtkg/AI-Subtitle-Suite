@@ -1,36 +1,39 @@
 import math
-from PySide6.QtCore import Qt, QTimer, QRectF, Signal
+from PySide6.QtCore import Qt, QTimer, QRect, QRectF, Signal
 from PySide6.QtGui import QPainter, QColor, QLinearGradient, QMouseEvent, QPen, QPainterPath, QPixmap, QImage
 from PySide6.QtWidgets import QWidget
 
+from ui.widgets.design_tokens import ColorToken
+from ui.widgets.icons import get_icon
+
 LIQUID_GLASS = {
     "nav_width": 64,
-    "nav_radius": 32,
-    "active_width": 50,
-    "active_height": 50,
-    "active_radius": 25,
+    "nav_radius": 10,
+    "active_width": 44,
+    "active_height": 44,
+    "active_radius": 10,
     "item_gap": 8,
     
     "diffusion_alpha": 0.13,
-    "tint_idle": 0.08,
+    "tint_idle": 0.13,
     "tint_active": 0.19,
-    "saturation": 1.10,
+    "saturation": 1.05,
     
-    "refraction_y": 1.5,
+    "refraction_y": 1.0,
     
     "dark_edge_width": 1.0,
-    "dark_edge_alpha": 60,  # 0-255 scale (~24%)
+    "dark_edge_alpha": 45,
     
-    "specular_width": 1.2,
-    "specular_alpha": 130,  # ~50%
-    "inner_glow_alpha": 28, # ~11%
+    "specular_width": 1.0,
+    "specular_alpha": 90,
+    "inner_glow_alpha": 24,
     
-    "shadow_y": 5,
-    "shadow_blur": 20,
-    "shadow_alpha": 40,     # ~16%
+    "shadow_y": 3,
+    "shadow_blur": 14,
+    "shadow_alpha": 35,
     
     "hover_scale": 1.015,
-    "press_scale": 0.985,
+    "press_scale": 0.98,
 }
 
 class LiquidNavWidget(QWidget):
@@ -38,15 +41,14 @@ class LiquidNavWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        # API Contract: 7 Tab chính (Dashboard, Workspace, Queue, Drafts, Export, Settings, Help)
+        # 6 Tab chính hiển thị trên Sidebar (Draft Center ẩn vào menu Dự án; Help Center và Kiểm âm đã gỡ; ID 10 = Rà soát phụ đề V1.1)
         self.tabs = [
-            {"icon": "📊", "id": 0, "tooltip": "Dashboard"},
-            {"icon": "🎬", "id": 1, "tooltip": "Studio Workspace"},
-            {"icon": "📋", "id": 3, "tooltip": "Queue & Output"},
-            {"icon": "📦", "id": 4, "tooltip": "Draft Center"},
-            {"icon": "🚀", "id": 5, "tooltip": "Export Center"},
-            {"icon": "⚙️", "id": 6, "tooltip": "Settings"},
-            {"icon": "❓", "id": 7, "tooltip": "Help"}
+            {"icon": "📊", "icon_name": "dashboard", "id": 0, "tooltip": "Dashboard"},
+            {"icon": "🎬", "icon_name": "video", "id": 1, "tooltip": "Studio Workspace"},
+            {"icon": "✅", "icon_name": "check-circle", "id": 10, "tooltip": "Rà soát phụ đề"},
+            {"icon": "📋", "icon_name": "list", "id": 3, "tooltip": "Queue & Output"},
+            {"icon": "🚀", "icon_name": "export", "id": 5, "tooltip": "Export Center"},
+            {"icon": "⚙️", "icon_name": "settings", "id": 6, "tooltip": "Settings"},
         ]
         
         self.tab_height = LIQUID_GLASS["active_height"] + LIQUID_GLASS["item_gap"]
@@ -77,7 +79,7 @@ class LiquidNavWidget(QWidget):
         
         # Background Cache
         self._blurred_bg = None
-        self._tint_color = QColor(139, 92, 246)
+        self._tint_color = QColor(ColorToken.ACCENT)
         
         self.physics_timer = QTimer(self)
         self.physics_timer.timeout.connect(self._update_physics)
@@ -177,11 +179,11 @@ class LiquidNavWidget(QWidget):
             self._is_dragging = True
             self._target_scale = LIQUID_GLASS["press_scale"]
             self._target_specular = LIQUID_GLASS["tint_active"]
-            self._target_y = max(10, min(self.height() - LIQUID_GLASS["active_height"], event.pos().y() - LIQUID_GLASS["active_height"]/2))
+            self._target_y = max(10, min(self.height() - LIQUID_GLASS["active_height"], event.position().y() - LIQUID_GLASS["active_height"]/2))
 
     def mouseMoveEvent(self, event: QMouseEvent):
         if getattr(self, "_is_dragging", False):
-            self._target_y = max(10, min(self.height() - LIQUID_GLASS["active_height"], event.pos().y() - LIQUID_GLASS["active_height"]/2))
+            self._target_y = max(10, min(self.height() - LIQUID_GLASS["active_height"], event.position().y() - LIQUID_GLASS["active_height"]/2))
 
     def mouseReleaseEvent(self, event: QMouseEvent):
         if event.button() == Qt.LeftButton:
@@ -231,61 +233,42 @@ class LiquidNavWidget(QWidget):
             painter.drawPixmap(blob_rect, self._blurred_bg, source_rect)
             painter.restore()
 
-        # 2. Context-aware Tint
+        # 2. Obsidian Pro DAW Sky Cyan Active Tint
         painter.save()
         painter.setClipPath(path)
         tint_alpha = int(self._specular_alpha * 255)
-        painter.fillPath(path, QColor(self._tint_color.red(), self._tint_color.green(), self._tint_color.blue(), tint_alpha))
+        accent_color = QColor(ColorToken.ACCENT)
+        painter.fillPath(path, QColor(accent_color.red(), accent_color.green(), accent_color.blue(), tint_alpha))
         painter.restore()
 
-        # 3. Inner Glow
+        # 3. Crisp 1px Accent Border
         painter.save()
-        inner_pen = QPen(QColor(255, 255, 255, LIQUID_GLASS["inner_glow_alpha"]))
-        inner_pen.setWidthF(1.0)
-        painter.setPen(inner_pen)
+        border_pen = QPen(QColor(accent_color.red(), accent_color.green(), accent_color.blue(), 110))
+        border_pen.setWidthF(1.0)
+        painter.setPen(border_pen)
         painter.drawPath(path)
         painter.restore()
 
-        # 4. Darkened Edge (Viền tối chặn sáng đáy)
-        dark_grad = QLinearGradient(blob_rect.topLeft(), blob_rect.bottomLeft())
-        dark_grad.setColorAt(0.0, QColor(0, 0, 0, 0))
-        dark_grad.setColorAt(0.7, QColor(0, 0, 0, int(LIQUID_GLASS["dark_edge_alpha"] * 0.3)))
-        dark_grad.setColorAt(1.0, QColor(0, 0, 0, LIQUID_GLASS["dark_edge_alpha"]))
-        
+        # 4. Left Active Accent Bar (3px indicator matching Obsidian DAW NavRail)
         painter.save()
-        dark_pen = QPen(dark_grad, LIQUID_GLASS["dark_edge_width"])
-        painter.setPen(dark_pen)
-        painter.drawPath(path)
-        painter.restore()
-
-        # 5. Specular Highlight (Vệt sáng phản quang trễ pha)
-        spec_grad = QLinearGradient(blob_rect.left(), self._highlight_y, blob_rect.right(), self._highlight_y + LIQUID_GLASS["active_height"])
-        spec_grad.setColorAt(0.0, QColor(255, 255, 255, LIQUID_GLASS["specular_alpha"]))
-        spec_grad.setColorAt(0.35, QColor(255, 255, 255, int(LIQUID_GLASS["specular_alpha"] * 0.1)))
-        spec_grad.setColorAt(0.4, QColor(255, 255, 255, 0))
-        
-        painter.save()
-        spec_pen = QPen(spec_grad, LIQUID_GLASS["specular_width"])
-        painter.setPen(spec_pen)
-        painter.drawPath(path)
-        painter.restore()
-
-        # 6. Icons & Text
         painter.resetTransform()
-        font = painter.font()
-        font.setPointSize(14)
-        painter.setFont(font)
-        
+        indicator_h = 20.0
+        indicator_y = self._blob_y + (LIQUID_GLASS["active_height"] - indicator_h) / 2.0
+        indicator_path = QPainterPath()
+        indicator_path.addRoundedRect(QRectF(0.0, indicator_y, 3.0, indicator_h), 1.5, 1.5)
+        painter.fillPath(indicator_path, accent_color)
+        painter.restore()
+
+        # 5. Monochrome SVG Icons
+        painter.resetTransform()
+        icon_px = 18
         for i, tab in enumerate(self.tabs):
             item_y = self._get_tab_y(i)
-            rect = QRectF(0, item_y, self.width(), LIQUID_GLASS["active_height"])
-            
             dist = abs(self._blob_y - item_y)
             is_active = dist < (LIQUID_GLASS["active_height"] / 2)
-            
-            if is_active:
-                painter.setPen(QColor(255, 255, 255, 255))
-            else:
-                painter.setPen(QColor(156, 163, 175, 180))
-                
-            painter.drawText(rect, Qt.AlignCenter, tab["icon"])
+            icon_color = ColorToken.ACCENT if is_active else ColorToken.TEXT_SECONDARY
+            icon_name = tab.get("icon_name", "dashboard")
+            icon = get_icon(icon_name, icon_color, icon_px)
+            px = int((self.width() - icon_px) / 2)
+            py = int(item_y + (LIQUID_GLASS["active_height"] - icon_px) / 2)
+            icon.paint(painter, QRect(px, py, icon_px, icon_px))

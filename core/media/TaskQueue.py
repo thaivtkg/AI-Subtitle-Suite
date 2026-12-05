@@ -86,7 +86,7 @@ class HardsubWorker(QThread):
     finished_signal = Signal(str, str)
     error_signal = Signal(str)
 
-    def __init__(self, video_path, srt_path, output_dir, font_size, font_color, font_name, project_state=None, segments=None, outline_width=2.0):
+    def __init__(self, video_path, srt_path, output_dir, font_size, font_color, font_name, project_state=None, segments=None, outline_width=2.0, animation_config=None):
         super().__init__()
         self.video_path = video_path
         self.srt_path = srt_path
@@ -97,6 +97,7 @@ class HardsubWorker(QThread):
         self.project_state = project_state
         self.segments = segments
         self.outline_width = outline_width
+        self.animation_config = animation_config
         self._is_cancelled = False
         self.current_process = None
 
@@ -154,6 +155,7 @@ class HardsubWorker(QThread):
                 outline_width=self.outline_width,
                 custom_presets=getattr(self.project_state, "style_presets", None),
                 cancel_check=lambda: self._is_cancelled,
+                animation_config=self.animation_config,
             )
 
             if not self._is_cancelled:

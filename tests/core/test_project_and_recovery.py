@@ -3746,7 +3746,16 @@ import unittest
 from unittest.mock import patch
 from PySide6.QtWidgets import QApplication
 from core.runtime.single_instance_guard import IpcAction, IpcRequest
-from main import build_ipc_request, run_secondary_instance
+from main import (
+    _ReloadSplashWindow,
+    _apply_win32_window_icon,
+    _destroy_win32_icons,
+    build_ipc_request,
+    build_reload_command,
+    purge_reloadable_modules,
+    run_secondary_instance,
+    spawn_reloaded_app,
+)
 from ui.dialogs.recovery_dialog import RecoveryChoice, RecoveryDialog
 from ui.dialogs.source_mismatch_dialog import SourceMismatchChoice, SourceMismatchDialog
 
@@ -3775,3 +3784,160 @@ class TestRecoveryUiIntegration(unittest.TestCase):
     def test_source_mismatch_dialog_exposes_unlinked_restore_and_discard(self):
         dialog = SourceMismatchDialog('session', 'project', 'timestamp')
         self.assertEqual(dialog.choices, (SourceMismatchChoice.RESTORE_UNLINKED, SourceMismatchChoice.DISCARD))
+
+    def test_build_reload_command_and_spawn_reloaded_app(self):
+        with tempfile.TemporaryDirectory(suffix='.ai-subtitle') as project_dir:
+            cmd = build_reload_command('pythonw.exe', 'main.py', project_dir)
+            self.assertEqual(cmd[0], 'pythonw.exe')
+            self.assertTrue(cmd[1].endswith('main.py'))
+            self.assertEqual(cmd[2], os.path.abspath(project_dir))
+            with patch('main.subprocess.Popen') as mock_popen:
+                spawn_reloaded_app(project_dir, executable='pythonw.exe', script_path='main.py')
+                mock_popen.assert_called_once()
+                args, kwargs = mock_popen.call_args
+                self.assertEqual(args[0], cmd)
+                self.assertTrue(kwargs['close_fds'])
+        cmd_no_target = build_reload_command('pythonw.exe', 'main.py', 'Z:/definitely_missing_path_xyz')
+        self.assertEqual(len(cmd_no_target), 2)
+
+    def test_action_reload_app_guards_busy_and_saves_dirty_project(self):
+        from types import SimpleNamespace
+        from ui.Gui import MainWindow
+
+        with tempfile.TemporaryDirectory(suffix='.ai-subtitle') as project_dir:
+            closed = []
+            saved = []
+            host = SimpleNamespace(
+                _is_any_ai_process_running=lambda: True,
+                _audio_export_worker=None,
+                worker=None,
+                hardsub_worker=None,
+                project_service=SimpleNamespace(project_dir=project_dir, current_project=object()),
+                revision_tracker=SimpleNamespace(is_dirty=True),
+                action_save_project=lambda: (saved.append(True), True)[1],
+                close=lambda: closed.append(True),
+                _reload_requested=False,
+                _reload_target_path='',
+            )
+            host._is_any_background_task_running_for_reload = (
+                lambda: MainWindow._is_any_background_task_running_for_reload(host)
+            )
+
+            # Busy AI worker blocks reload
+            with patch('ui.toast.Toast.show_warning') as mock_warn:
+                self.assertFalse(MainWindow.action_reload_app(host))
+                mock_warn.assert_called_once()
+            self.assertFalse(host._reload_requested)
+            self.assertEqual(closed, [])
+
+            # Idle + dirty project -> saves first, captures project_dir, closes cleanly
+            host._is_any_ai_process_running = lambda: False
+            self.assertTrue(MainWindow.action_reload_app(host))
+            self.assertEqual(saved, [True])
+            self.assertTrue(host._reload_requested)
+            self.assertEqual(host._reload_target_path, project_dir)
+            self.assertEqual(closed, [True])
+
+            # Failed save aborts reload without closing
+            closed.clear()
+            host._reload_requested = False
+            host.action_save_project = lambda: False
+            self.assertFalse(MainWindow.action_reload_app(host))
+            self.assertFalse(host._reload_requested)
+            self.assertEqual(closed, [])
+
+    def test_apply_win32_window_icon_loads_and_sets_hicon(self):
+        from PySide6.QtWidgets import QWidget
+        from core.runtime.runtime_paths import RuntimePaths
+
+        icon_path = str(RuntimePaths.get_resources_dir() / 'app_icon.ico')
+        self.assertTrue(os.path.isfile(icon_path))
+        w = QWidget()
+        handles = _apply_win32_window_icon(w, icon_path)
+        try:
+            if os.name == 'nt':
+                self.assertTrue(handles[0] != 0 and handles[1] != 0)
+        finally:
+            _destroy_win32_icons(handles)
+            w.close()
+
+    def test_purge_reloadable_modules_preserves_ipc_and_runtime_contracts(self):
+        fake_modules = {
+            'ui': object(),
+            'ui.Gui': object(),
+            'ui.theme': object(),
+            'core': object(),
+            'core.app_context': object(),
+            'core.runtime': object(),
+            'core.runtime.runtime_paths': object(),
+            'core.runtime.single_instance_guard': object(),
+            'core.asr.generation_service': object(),
+            'core.timeline.timeline_controller': object(),
+            'PySide6.QtWidgets': object(),
+            'numpy': object(),
+        }
+        removed = set(purge_reloadable_modules(fake_modules))
+        self.assertEqual(
+            removed,
+            {'ui', 'ui.Gui', 'ui.theme', 'core.asr.generation_service', 'core.timeline.timeline_controller'},
+        )
+        for keep in (
+            'core',
+            'core.app_context',
+            'core.runtime',
+            'core.runtime.runtime_paths',
+            'core.runtime.single_instance_guard',
+            'PySide6.QtWidgets',
+            'numpy',
+        ):
+            self.assertIn(keep, fake_modules)
+
+    def test_reload_splash_window_renders_and_closes_cleanly(self):
+        splash = _ReloadSplashWindow()
+        try:
+            splash.resize(320, 200)
+            splash.show()
+            splash._tick()
+            pixmap = splash.grab()
+            self.assertFalse(pixmap.isNull())
+        finally:
+            splash.close()
+            self.assertFalse(splash._timer.isActive())
+
+    def test_action_reload_app_uses_in_process_callback_and_supports_hard_restart(self):
+        from types import SimpleNamespace
+        from ui.Gui import MainWindow
+
+        with tempfile.TemporaryDirectory(suffix='.ai-subtitle') as project_dir:
+            closed = []
+            in_process_calls = []
+            host = SimpleNamespace(
+                _is_any_ai_process_running=lambda: False,
+                _audio_export_worker=None,
+                worker=None,
+                hardsub_worker=None,
+                project_service=SimpleNamespace(project_dir=project_dir, current_project=object()),
+                revision_tracker=SimpleNamespace(is_dirty=False),
+                action_save_project=lambda: True,
+                close=lambda: closed.append(True),
+                _active_nav_index=5,
+                _in_process_reload_callback=lambda win: in_process_calls.append(win),
+                _reload_requested=False,
+                _reload_target_path='',
+            )
+            host._is_any_background_task_running_for_reload = (
+                lambda: MainWindow._is_any_background_task_running_for_reload(host)
+            )
+
+            # Default Ctrl+Shift+R -> invokes in-process callback without closing via external respawn
+            self.assertTrue(MainWindow.action_reload_app(host))
+            self.assertEqual(in_process_calls, [host])
+            self.assertFalse(host._reload_requested)
+            self.assertEqual(host._reload_target_path, project_dir)
+            self.assertEqual(host._reload_active_nav_index, 5)
+            self.assertEqual(closed, [])
+
+            # hard_restart=True (Ctrl+Shift+Alt+R) -> bypasses in-process callback and requests process respawn
+            self.assertTrue(MainWindow.action_reload_app(host, hard_restart=True))
+            self.assertTrue(host._reload_requested)
+            self.assertEqual(closed, [True])

@@ -362,6 +362,22 @@ class TestQualityInspectorPanel(unittest.TestCase):
         self.assertGreater(overlay._blob_w, 200.0)
         self.assertEqual(overlay._blob_x, 4.0)
 
+    def test_fix_small_gaps_button_and_video_duration_out_of_range(self):
+        panel = QualityInspectorPanel()
+        triggered = []
+        panel.fix_small_gaps_requested.connect(lambda: triggered.append(True))
+        panel.set_video_duration(2500)
+        panel.set_segments([
+            {'id': '1', 'start': 0, 'end': 1000, 'text': 'Câu 1'},
+            {'id': '2', 'start': 1050, 'end': 3000, 'text': 'Câu 2'},
+        ])
+        panel.refresh()
+        self.assertTrue(panel.fix_small_gaps_button.isEnabled())
+        self.assertEqual(panel.fix_small_gaps_button.text(), 'Auto-fix Gap nhỏ (1)')
+        self.assertIn('out_of_video_range', [i.rule_id for i in panel._issues])
+        panel.fix_small_gaps_button.click()
+        self.assertEqual(triggered, [True])
+
 
 # ============================================================================
 # Merged from: tests/core/test_subtitle_edit_commands.py
@@ -851,9 +867,70 @@ class TestSubtitleQualityAnalyzer(unittest.TestCase):
     def test_order_empty_single_and_invalid_duration_are_safe(self):
         self.assertEqual(SubtitleQualityAnalyzer.analyze([]), [])
         self.assertEqual(SubtitleQualityAnalyzer.analyze([segment(0, 1000)]), [])
-        self.assertEqual(SubtitleQualityAnalyzer.analyze([segment(1000, 1000)]), [])
+        invalid_issues = SubtitleQualityAnalyzer.analyze([segment(1000, 1000)])
+        self.assertEqual([issue.rule_id for issue in invalid_issues], ['invalid_range'])
+        self.assertIs(invalid_issues[0].severity, QualitySeverity.ERROR)
+        self.assertEqual(invalid_issues[0].actual_value, 0)
         issues = SubtitleQualityAnalyzer.analyze([segment(0, 1000, 'x' * 43), segment(900, 2000, 'x' * 21)])
         self.assertEqual([issue.rule_id for issue in issues], ['reading_speed', 'line_too_long', 'subtitle_overlap'])
+
+    def test_restored_error_and_empty_text_rules_with_video_duration_and_values(self):
+        bad_fmt = SubtitleQualityAnalyzer.analyze([segment('bad', 1000, 'ok')])
+        self.assertEqual([(i.rule_id, i.severity) for i in bad_fmt], [('invalid_timestamp_format', QualitySeverity.ERROR)])
+
+        neg_start = SubtitleQualityAnalyzer.analyze([segment(-100, 1000, 'ok')])
+        self.assertIn(('invalid_start', QualitySeverity.ERROR), [(i.rule_id, i.severity) for i in neg_start])
+
+        out_of_range = SubtitleQualityAnalyzer.analyze([segment(1000, 5000, 'ok')], video_duration_ms=4000)
+        self.assertEqual([(i.rule_id, i.severity, i.actual_value, i.expected_value) for i in out_of_range], [
+            ('out_of_video_range', QualitySeverity.ERROR, 5000, 4000),
+        ])
+
+        empty_blank = SubtitleQualityAnalyzer.analyze([segment(0, 1200, '   ')])
+        self.assertEqual([(i.rule_id, i.severity) for i in empty_blank], [('empty_text', QualitySeverity.WARNING)])
+
+        # Placeholder timing slot counts as empty_text and must NOT trigger false reading_speed
+        placeholder = SubtitleQualityAnalyzer.analyze([segment(0, 900, '[ Chưa có nội dung ]')])
+        self.assertEqual([(i.rule_id, i.severity) for i in placeholder], [('empty_text', QualitySeverity.WARNING)])
+
+    def test_info_rules_trailing_period_untranslated_and_whitespace(self):
+        # trailing_period catches single '.' but ignores '...' and '…'
+        dot_issues = SubtitleQualityAnalyzer.analyze([segment(0, 2000, 'Xin chào.')])
+        self.assertEqual([(i.rule_id, i.severity, i.actual_value) for i in dot_issues], [
+            ('trailing_period', QualitySeverity.INFO, '.'),
+        ])
+        self.assertEqual(SubtitleQualityAnalyzer.analyze([segment(0, 2000, 'Chờ đã...')]), [])
+        self.assertEqual(SubtitleQualityAnalyzer.analyze([segment(0, 2000, 'Chờ đã…')]), [])
+
+        # untranslated_text catches Hiragana / Katakana / Kanji
+        jp_issues = SubtitleQualityAnalyzer.analyze([segment(0, 2000, 'Xin chào 魔王')])
+        self.assertEqual([(i.rule_id, i.severity, i.actual_value) for i in jp_issues], [
+            ('untranslated_text', QualitySeverity.INFO, 2),
+        ])
+
+        # whitespace_issue catches double spaces, edge spaces on lines, and blank inner lines
+        for bad_ws in ('Xin  chào', 'Dòng 1 \nDòng 2', 'Dòng 1\n\nDòng 2'):
+            ws_issues = SubtitleQualityAnalyzer.analyze([segment(0, 2500, bad_ws)])
+            self.assertIn(('whitespace_issue', QualitySeverity.INFO), [(i.rule_id, i.severity) for i in ws_issues])
+
+    def test_fix_small_gaps_closes_to_zero_or_widens_when_exceeding_max_duration(self):
+        # 1. Normal small gap (50ms) -> closes cleanly to 0ms without mutating input
+        raw = [
+            {'id': 'a', 'start': '00:00:01,000', 'end': '00:00:02,000', 'start_ms': 1000, 'end_ms': 2000, 'text': 'Câu 1'},
+            {'id': 'b', 'start': '00:00:02,050', 'end': '00:00:04,000', 'start_ms': 2050, 'end_ms': 4000, 'text': 'Câu 2'},
+            # 2. Already 6980ms long + 50ms gap (> 7000ms) -> widens gap to 100ms instead of creating duration_too_long
+            {'id': 'c', 'start': '00:00:10,000', 'end': '00:00:16,980', 'start_ms': 10000, 'end_ms': 16980, 'text': 'Câu dài'},
+            {'id': 'd', 'start': '00:00:17,030', 'end': '00:00:19,000', 'start_ms': 17030, 'end_ms': 19000, 'text': 'Câu sau'},
+        ]
+        orig_end_0 = raw[0]['end']
+        fixed, count = SubtitleQualityAnalyzer.fix_small_gaps(raw)
+        self.assertEqual(raw[0]['end'], orig_end_0)
+        self.assertEqual(count, 2)
+        self.assertEqual(fixed[0]['end'], '00:00:02,050')
+        self.assertEqual(fixed[0]['end_ms'], 2050)
+        self.assertEqual(fixed[2]['end'], '00:00:16,930')
+        self.assertEqual(fixed[2]['end_ms'], 16930)
+        self.assertEqual(SubtitleQualityAnalyzer.analyze(fixed), [])
 
     def test_analysis_does_not_mutate_segments_or_revision_tracker(self):
         subtitles = [segment(0, 1000, 'x' * 43)]

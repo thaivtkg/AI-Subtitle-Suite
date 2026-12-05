@@ -1,4 +1,4 @@
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.theme import Theme
+from ui.widgets.icons import get_icon
 from ui.activity_log import ActivityLogModel, ActivityLogView
 
 
@@ -60,22 +61,19 @@ class DashboardPage(QWidget):
         pipeline_col = QVBoxLayout()
         pipeline_col.setSpacing(6)
 
-        lbl_s_title = QLabel("⚡ Pipeline Overview")
-        lbl_s_title.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {Theme.TEXT_PRIMARY}; border: none;")
+        lbl_s_title = QLabel("Pipeline Overview")
+        lbl_s_title.setStyleSheet(f"font-weight: 600; font-size: 13px; color: {Theme.TEXT_PRIMARY}; border: none;")
         pipeline_col.addWidget(lbl_s_title)
 
         self.lbl_queue_overview = QLabel("Queue: 0 items loaded · Output: Default")
         self.lbl_queue_overview.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; font-size: 12px; border: none;")
         pipeline_col.addWidget(self.lbl_queue_overview)
 
-        self.quick_progress = QProgressBar()
+        from ui.widgets.smooth_progress_bar import SmoothProgressBar
+        self.quick_progress = SmoothProgressBar()
         self.quick_progress.setValue(0)
         self.quick_progress.setFixedHeight(4)
         self.quick_progress.setTextVisible(False)
-        self.quick_progress.setStyleSheet(
-            f"QProgressBar {{ background: {Theme.SURFACE_SOFT}; border: none; border-radius: 2px; }} "
-            f"QProgressBar::chunk {{ background: {Theme.PRIMARY_GRADIENT}; border-radius: 2px; }}"
-        )
         pipeline_col.addWidget(self.quick_progress)
         mid_layout.addLayout(pipeline_col, stretch=3)
 
@@ -83,28 +81,32 @@ class DashboardPage(QWidget):
         actions_col = QVBoxLayout()
         actions_col.setSpacing(6)
 
-        lbl_a_title = QLabel("🚀 Quick Navigation")
-        lbl_a_title.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {Theme.TEXT_PRIMARY}; border: none;")
+        lbl_a_title = QLabel("Quick Navigation")
+        lbl_a_title.setStyleSheet(f"font-weight: 600; font-size: 13px; color: {Theme.TEXT_PRIMARY}; border: none;")
         actions_col.addWidget(lbl_a_title)
 
         actions_btn_row = QHBoxLayout()
         actions_btn_row.setSpacing(8)
 
-        btn_go_workspace = QPushButton("🎬 Studio Workspace")
-        btn_go_workspace.setFixedHeight(30)
+        btn_go_workspace = QPushButton(" Studio Workspace")
+        btn_go_workspace.setIcon(get_icon("video", Theme.CYAN, 14))
+        btn_go_workspace.setIconSize(QSize(14, 14))
+        btn_go_workspace.setFixedHeight(32)
         btn_go_workspace.setStyleSheet(
             f"QPushButton {{ background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_PRIMARY}; "
-            f"border: 1px solid {Theme.BORDER}; border-radius: 6px; padding: 4px 12px; font-weight: 600; font-size: 12px; }} "
+            f"border: 1px solid {Theme.BORDER_MUTED}; border-radius: 8px; padding: 4px 12px; font-weight: 600; font-size: 12px; }} "
             f"QPushButton:hover {{ background-color: {Theme.SURFACE_SOFT}; border-color: {Theme.CYAN}; color: {Theme.CYAN}; }}"
         )
         btn_go_workspace.clicked.connect(lambda: self.navigate_requested.emit(1))
         actions_btn_row.addWidget(btn_go_workspace)
 
-        btn_go_queue = QPushButton("📋 Task Queue")
-        btn_go_queue.setFixedHeight(30)
+        btn_go_queue = QPushButton(" Task Queue")
+        btn_go_queue.setIcon(get_icon("list", Theme.TEXT_SECONDARY, 14))
+        btn_go_queue.setIconSize(QSize(14, 14))
+        btn_go_queue.setFixedHeight(32)
         btn_go_queue.setStyleSheet(
             f"QPushButton {{ background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_PRIMARY}; "
-            f"border: 1px solid {Theme.BORDER}; border-radius: 6px; padding: 4px 12px; font-weight: 600; font-size: 12px; }} "
+            f"border: 1px solid {Theme.BORDER_MUTED}; border-radius: 8px; padding: 4px 12px; font-weight: 600; font-size: 12px; }} "
             f"QPushButton:hover {{ background-color: {Theme.SURFACE_SOFT}; border-color: {Theme.CYAN}; color: {Theme.CYAN}; }}"
         )
         btn_go_queue.clicked.connect(lambda: self.navigate_requested.emit(2))
@@ -116,9 +118,10 @@ class DashboardPage(QWidget):
 
         # 2.5 Hardware & Model Compatibility Card
         self.hw_container = QFrame()
+        self.hw_container.setObjectName("HardwareCompatCard")
         self.hw_container.setStyleSheet(
-            f"background-color: {Theme.SURFACE_ELEVATED}; border: 1px solid {Theme.BORDER}; "
-            f"border-radius: 8px;"
+            f"QFrame#HardwareCompatCard {{ background-color: {Theme.SURFACE}; border: 1px solid {Theme.BORDER}; "
+            f"border-radius: 10px; }}"
         )
         hw_layout = QHBoxLayout(self.hw_container)
         hw_layout.setContentsMargins(14, 10, 14, 10)
@@ -126,8 +129,8 @@ class DashboardPage(QWidget):
 
         hw_info_col = QVBoxLayout()
         hw_info_col.setSpacing(4)
-        lbl_hw_title = QLabel("🛡️ Tương thích cấu hình & Đề xuất AI")
-        lbl_hw_title.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {Theme.TEXT_PRIMARY}; border: none;")
+        lbl_hw_title = QLabel("Tương thích cấu hình & Đề xuất AI")
+        lbl_hw_title.setStyleSheet(f"font-weight: 600; font-size: 13px; color: {Theme.TEXT_PRIMARY}; border: none;")
         hw_info_col.addWidget(lbl_hw_title)
 
         self.lbl_hw_recommendation = QLabel("Đang kiểm tra cấu hình...")
@@ -139,24 +142,28 @@ class DashboardPage(QWidget):
         hw_btn_layout = QHBoxLayout()
         hw_btn_layout.setSpacing(8)
 
-        self.btn_auto_test = QPushButton("⚡ Test tự động")
-        self.btn_auto_test.setFixedHeight(30)
+        self.btn_auto_test = QPushButton("Test tự động")
+        self.btn_auto_test.setIcon(get_icon("zap", Theme.CYAN, 14))
+        self.btn_auto_test.setIconSize(QSize(14, 14))
+        self.btn_auto_test.setFixedHeight(32)
         self.btn_auto_test.setToolTip("Tự động kiểm tra cấu hình máy và cập nhật đề xuất")
         self.btn_auto_test.setStyleSheet(
-            f"QPushButton {{ background-color: {Theme.SURFACE_SOFT}; color: {Theme.CYAN}; "
-            f"border: 1px solid {Theme.BORDER}; border-radius: 6px; padding: 4px 12px; font-weight: 600; font-size: 12px; }} "
-            f"QPushButton:hover {{ background-color: {Theme.SURFACE}; border-color: {Theme.CYAN}; }}"
+            f"QPushButton {{ background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.CYAN}; "
+            f"border: 1px solid {Theme.BORDER_MUTED}; border-radius: 8px; padding: 4px 12px; font-weight: 600; font-size: 12px; }} "
+            f"QPushButton:hover {{ background-color: {Theme.SURFACE_SOFT}; border-color: {Theme.CYAN}; }}"
         )
         self.btn_auto_test.clicked.connect(self._run_auto_test)
         hw_btn_layout.addWidget(self.btn_auto_test)
 
-        self.btn_manual_test = QPushButton("🔍 Test thủ công")
-        self.btn_manual_test.setFixedHeight(30)
+        self.btn_manual_test = QPushButton("Test thủ công")
+        self.btn_manual_test.setIcon(get_icon("search", Theme.TEXT_SECONDARY, 14))
+        self.btn_manual_test.setIconSize(QSize(14, 14))
+        self.btn_manual_test.setFixedHeight(32)
         self.btn_manual_test.setToolTip("Mở bảng kiểm tra chi tiết các tính năng và model hỗ trợ")
         self.btn_manual_test.setStyleSheet(
-            f"QPushButton {{ background-color: {Theme.SURFACE_SOFT}; color: {Theme.TEXT_PRIMARY}; "
-            f"border: 1px solid {Theme.BORDER}; border-radius: 6px; padding: 4px 12px; font-weight: 600; font-size: 12px; }} "
-            f"QPushButton:hover {{ background-color: {Theme.SURFACE}; border-color: {Theme.PRIMARY_PURPLE}; color: {Theme.PRIMARY_PURPLE}; }}"
+            f"QPushButton {{ background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_PRIMARY}; "
+            f"border: 1px solid {Theme.BORDER_MUTED}; border-radius: 8px; padding: 4px 12px; font-weight: 600; font-size: 12px; }} "
+            f"QPushButton:hover {{ background-color: {Theme.SURFACE_SOFT}; border-color: {Theme.CYAN}; color: {Theme.CYAN}; }}"
         )
         self.btn_manual_test.clicked.connect(self._open_manual_test)
         hw_btn_layout.addWidget(self.btn_manual_test)
@@ -164,19 +171,19 @@ class DashboardPage(QWidget):
         hw_layout.addLayout(hw_btn_layout)
         layout.addWidget(self.hw_container)
 
-        # 2.8 Recent Projects Card (Zen / Liquid Theme)
+        # 2.8 Recent Projects Card (Obsidian Pro DAW)
         self.recent_container = QFrame()
         self.recent_container.setObjectName("RecentProjectsCard")
         self.recent_container.setStyleSheet(
-            f"QFrame#RecentProjectsCard {{ background-color: {Theme.SURFACE_ELEVATED}; border: 1px solid {Theme.BORDER}; "
-            f"border-radius: 8px; }}"
+            f"QFrame#RecentProjectsCard {{ background-color: {Theme.SURFACE}; border: 1px solid {Theme.BORDER}; "
+            f"border-radius: 10px; }}"
         )
         recent_layout = QVBoxLayout(self.recent_container)
         recent_layout.setContentsMargins(14, 10, 14, 10)
         recent_layout.setSpacing(8)
 
-        lbl_recent_title = QLabel("📁  Dự Án Gần Đây")
-        lbl_recent_title.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {Theme.TEXT_PRIMARY}; border: none;")
+        lbl_recent_title = QLabel("Dự Án Gần Đây")
+        lbl_recent_title.setStyleSheet(f"font-weight: 600; font-size: 13px; color: {Theme.TEXT_PRIMARY}; border: none;")
         recent_layout.addWidget(lbl_recent_title)
 
         self.recent_list_layout = QVBoxLayout()
@@ -235,7 +242,7 @@ class DashboardPage(QWidget):
         )
         gpu_label = profile.gpu_name if profile.has_cuda else "CPU Mode"
         self.lbl_hw_recommendation.setText(
-            f"✅ <b>{gpu_label}</b> ({profile.total_vram_gb} GB) · "
+            f"<span style='color: {status_color};'>●</span> <b>{gpu_label}</b> ({profile.total_vram_gb} GB) · "
             f"Đánh giá: <span style='color: {status_color}; font-weight: 700;'>{profile.stability_rating}</span> · "
             f"Gợi ý: <b style='color: {Theme.CYAN};'>{profile.recommended_model} ({profile.recommended_compute})</b>"
         )
@@ -259,8 +266,9 @@ class DashboardPage(QWidget):
         )
 
         lbl_v = QLabel(val)
+        lbl_v.setFont(Theme.mono_font(14, bold=True))
         lbl_v.setStyleSheet(
-            f"color: {color}; font-size: 19px; font-weight: 800; border: none;"
+            f"color: {color}; font-family: {Theme.FONT_MONO}; font-size: 18px; font-weight: 700; border: none;"
         )
 
         l.addWidget(lbl_t)
@@ -300,9 +308,10 @@ class DashboardPage(QWidget):
             row_layout.setContentsMargins(6, 4, 6, 4)
             row_layout.setSpacing(10)
 
-            lbl_icon = QLabel("📁")
+            lbl_icon = QLabel()
+            lbl_icon.setPixmap(get_icon("folder", Theme.CYAN, 15).pixmap(15, 15))
             lbl_icon.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            lbl_icon.setStyleSheet("border: none; font-size: 14px;")
+            lbl_icon.setStyleSheet("border: none; background: transparent;")
             row_layout.addWidget(lbl_icon)
 
             info_col = QVBoxLayout()

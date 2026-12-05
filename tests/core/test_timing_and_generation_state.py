@@ -630,6 +630,76 @@ def test_project_switch_does_not_reuse_other_project_history(app, project, tmp_p
     assert history.initial_state is None
     assert history.checkpoint_history == []
 
+
+def test_clear_generation_history_persists_isolates_sources_and_confirms_ui(app, project):
+    from PySide6.QtWidgets import QMessageBox
+
+    history = SubtitleGenerationService(None, project)
+    project.current_project.state.active_subtitle_source_id = 'source_a'
+    history.create_history_checkpoint([], is_initial=True)
+    history.create_history_checkpoint([{'start_ms': 1000, 'end_ms': 2000, 'text': 'A1'}], is_timing=True)
+
+    project.current_project.state.active_subtitle_source_id = 'source_b'
+    history.create_history_checkpoint([{'start_ms': 3000, 'end_ms': 4000, 'text': 'B1'}], is_timing=True)
+
+    project.current_project.state.active_subtitle_source_id = 'source_a'
+    panel = panel_for(history)
+    panel.refresh_history()
+    assert panel.history_list.count() == 2
+    assert panel.btn_clear_history.isEnabled() is True
+
+    # Cancel confirmation keeps history untouched
+    with patch('PySide6.QtWidgets.QMessageBox.question', return_value=QMessageBox.No):
+        panel.btn_clear_history.click()
+    assert panel.history_list.count() == 2
+    assert len(history.checkpoint_history) == 1
+
+    # Confirm clears active source_a history and disables buttons
+    with patch('PySide6.QtWidgets.QMessageBox.question', return_value=QMessageBox.Yes):
+        panel.btn_clear_history.click()
+    assert panel.history_list.count() == 0
+    assert panel.btn_clear_history.isEnabled() is False
+    assert panel.btn_rollback.isEnabled() is False
+    assert history.initial_state is None
+    assert history.checkpoint_history == []
+
+    # Persisted on disk & source_b remains intact
+    reopened = ProjectService(ArtifactStore())
+    reopened.open_project(project.project_dir)
+    reopened.current_project.state.active_subtitle_source_id = 'source_a'
+    restored_a = SubtitleGenerationService(None, reopened)
+    restored_a._ensure_history_loaded()
+    assert restored_a.initial_state is None
+    assert restored_a.checkpoint_history == []
+
+    reopened.current_project.state.active_subtitle_source_id = 'source_b'
+    assert len(restored_a.checkpoint_history) == 1
+
+
+def test_liquid_overlay_hides_active_blob_when_history_list_is_cleared(app, project):
+    from ui.liquid_physics import apply_liquid_overlay
+
+    history = SubtitleGenerationService(None, project)
+    history.create_history_checkpoint([], is_initial=True)
+    history.create_history_checkpoint([{'start_ms': 1000, 'end_ms': 2000, 'text': 'A1'}], is_timing=True)
+    panel = panel_for(history)
+    panel.resize(420, 600)
+    panel.show()
+    app.processEvents()
+
+    overlay = apply_liquid_overlay(panel.history_list)
+    panel.history_list.setCurrentRow(0)
+    overlay._sync_active_target()
+    assert overlay._blob_y >= 0
+
+    history.clear_history()
+    panel.refresh_history()
+    app.processEvents()
+    assert panel.history_list.count() == 0
+    assert overlay._blob_y < 0
+    assert overlay._target_y < 0
+    panel.close()
+
 def test_quick_and_selected_rollback_use_parent_window(app, project):
     history = SubtitleGenerationService(None, project)
     history.create_history_checkpoint([], is_initial=True)

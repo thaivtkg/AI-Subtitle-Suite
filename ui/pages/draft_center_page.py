@@ -3,7 +3,7 @@ import os
 import time
 
 import PySide6
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.widgets.empty_state import EmptyStateWidget
+from ui.widgets.icons import get_icon
 from ui.theme import Theme
 from ui.toast import Toast
 
@@ -34,13 +35,16 @@ class DraftCenterPage(QWidget):
 
         # Header bar
         header = QHBoxLayout()
-        title = QLabel("📦 Draft Artifacts Manager")
-        title.setStyleSheet(f"font-size: 15px; font-weight: bold; color: {Theme.TEXT_PRIMARY}; border: none;")
+        title = QLabel("Draft Artifacts Manager")
+        title.setProperty("class", "PageTitle")
+        title.setStyleSheet(f"font-size: 18px; font-weight: 600; color: {Theme.TEXT_PRIMARY}; border: none;")
         header.addWidget(title)
         header.addStretch()
 
-        btn_refresh = QPushButton("🔄 Làm mới")
+        btn_refresh = QPushButton("Làm mới")
         btn_refresh.setObjectName("btn_secondary")
+        btn_refresh.setIcon(get_icon("refresh", Theme.TEXT_SECONDARY, 14))
+        btn_refresh.setIconSize(QSize(14, 14))
         btn_refresh.clicked.connect(self.scan_drafts)
         header.addWidget(btn_refresh)
         layout.addLayout(header)
@@ -162,24 +166,26 @@ class DraftCenterPage(QWidget):
         l.addWidget(btn_open)
 
         # [FIX] Thêm nút Continue (Mới)
-        btn_continue = QPushButton("▶ Continue")
+        btn_continue = QPushButton("Continue")
+        btn_continue.setIcon(get_icon("play", "#FFFFFF", 13))
+        btn_continue.setIconSize(QSize(13, 13))
         btn_continue.setCursor(Qt.PointingHandCursor)
         btn_continue.setMinimumHeight(28)
         btn_continue.setStyleSheet(f"""
             QPushButton {{
-                background: {Theme.PRIMARY_GRADIENT};
+                background: {Theme.PRIMARY_PURPLE};
                 color: #FFFFFF;
                 border: none;
-                border-radius: 4px;
+                border-radius: 6px;
                 padding: 4px 12px;
-                font-weight: bold;
+                font-weight: 600;
                 font-size: 11px;
             }}
             QPushButton:hover {{
-                background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0, stop: 0 #9D74FF, stop: 1 #F472B6);
+                background: {Theme.PRIMARY_HOVER};
             }}
             QPushButton:pressed {{
-                background: {Theme.PRIMARY_PURPLE};
+                background: {Theme.PRIMARY_PRESSED};
             }}
         """)
         btn_continue.clicked.connect(lambda checked=False, p=path: self.continue_draft_requested.emit(p))

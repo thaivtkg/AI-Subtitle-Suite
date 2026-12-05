@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, Qt
 from PySide6.QtGui import QKeyEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QStackedWidget, QWidget
 from core.subtitle.global_undo_manager import GlobalUndoManager
 from core.subtitle.selection_controller import SelectionSource, SubtitleSelectionController
@@ -126,6 +127,75 @@ def test_sub_editor_context_menu_shows_delete_action_and_emits_signal(qapp):
         assert 'Xóa 3 câu đã chọn (Delete)' in captured_labels
         assert emitted == [[0, 2, 4]]
     finally:
+        win.deleteLater()
+
+def test_sub_editor_right_click_preserves_multi_selection_and_supports_review_action(qapp):
+    win = _HarnessWindow(_make_segments(6))
+    try:
+        win.resize(900, 600)
+        win.show()
+        qapp.processEvents()
+
+        table = win.sub_editor.table
+        sel_model = table.selectionModel()
+        for r in (0, 1, 2):
+            sel_model.select(
+                table.model().index(r, 0),
+                QItemSelectionModel.Select | QItemSelectionModel.Rows,
+            )
+        qapp.processEvents()
+        assert win.sub_editor._get_selected_source_indices() == [0, 1, 2]
+
+        # Real right-click on already-selected row 1 must NOT collapse multi-selection
+        row1_pos = table.visualRect(table.model().index(1, 0)).center()
+        QTest.mousePress(table.viewport(), Qt.RightButton, Qt.NoModifier, row1_pos)
+        QTest.mouseRelease(table.viewport(), Qt.RightButton, Qt.NoModifier, row1_pos)
+        qapp.processEvents()
+        assert win.sub_editor._get_selected_source_indices() == [0, 1, 2]
+
+        review_emitted = []
+        win.sub_editor.send_to_review_requested.connect(review_emitted.append)
+        captured_labels = []
+        from PySide6.QtWidgets import QMenu as _RealQMenu
+
+        class _FakeReviewMenu(_RealQMenu):
+            def exec(self, *_args, **_kwargs):
+                captured_labels.extend(a.text() for a in self.actions() if a.text())
+                return next(a for a in self.actions() if "Gửi 3 câu đã chọn sang Rà soát phụ đề" in a.text())
+
+        with patch("PySide6.QtWidgets.QMenu", _FakeReviewMenu):
+            win.sub_editor._show_table_context_menu(row1_pos)
+
+        assert "Nhận diện âm thanh Whisper (3 câu đã chọn)" in captured_labels
+        assert "Gửi 3 câu đã chọn sang Rà soát phụ đề" in captured_labels
+        assert "Đánh dấu Đạt (3 câu)" in captured_labels
+        assert not any("Gộp" in lbl for lbl in captured_labels)
+        assert "Xóa 3 câu đã chọn (Delete)" in captured_labels
+        assert review_emitted == [["seg-1", "seg-2", "seg-3"]]
+
+        # Real right-click on unselected row 4 replaces selection with [4] and shows single-row actions
+        row4_pos = table.visualRect(table.model().index(4, 0)).center()
+        QTest.mousePress(table.viewport(), Qt.RightButton, Qt.NoModifier, row4_pos)
+        QTest.mouseRelease(table.viewport(), Qt.RightButton, Qt.NoModifier, row4_pos)
+        qapp.processEvents()
+        assert win.sub_editor._get_selected_source_indices() == [4]
+
+        single_labels = []
+
+        class _FakeSingleMenu(_RealQMenu):
+            def exec(self, *_args, **_kwargs):
+                single_labels.extend(a.text() for a in self.actions() if a.text())
+                return None
+
+        with patch("PySide6.QtWidgets.QMenu", _FakeSingleMenu):
+            win.sub_editor._show_table_context_menu(row4_pos)
+
+        assert "Xóa câu này (Delete)" in single_labels
+        assert "Gửi câu này sang Rà soát phụ đề" in single_labels
+        assert "Đánh dấu Đạt" in single_labels
+        assert not any("Gộp" in lbl for lbl in single_labels)
+    finally:
+        win.close()
         win.deleteLater()
 
 def test_pagination_cross_page_timeline_selection_and_last_page_clamp(qapp):
@@ -343,7 +413,6 @@ from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QPushButton
 from ui.dialogs.hotkeys_cheatsheet_dialog import HotkeysCheatsheetDialog
-from ui.pages.help_center_page import HelpCenterPage
 
 class TestHotkeysDialog(unittest.TestCase):
 
@@ -377,11 +446,6 @@ class TestHotkeysDialog(unittest.TestCase):
         self.assertIsNone(dialog._drag_pos)
         dialog.close()
 
-    def test_help_center_shortcuts_hidden(self):
-        """Đảm bảo phím tắt đã được ẩn khỏi trang Help Center."""
-        page = HelpCenterPage()
-        self.assertTrue(page._shortcuts.isHidden())
-
     def test_hotkeys_dialog_excludes_cat_studio_group(self):
         """Nhóm CAT Translation Studio đã bị gỡ bỏ khỏi bảng phím tắt."""
         from PySide6.QtWidgets import QLabel
@@ -390,6 +454,16 @@ class TestHotkeysDialog(unittest.TestCase):
         self.assertFalse(any(('CAT TRANSLATION STUDIO' in t for t in labels)))
         self.assertFalse(any(('AI Translate' in t for t in labels)))
         self.assertFalse(any(('Add to Glossary' in t for t in labels)))
+        dialog.close()
+
+    def test_hotkeys_dialog_includes_manual_timing_shortcuts(self):
+        """Bảng phím tắt hiển thị đầy đủ phím tắt tạo Timing thủ công (Insert, [, ], Shift + Kéo Waveform, Enter)."""
+        from PySide6.QtWidgets import QLabel
+        dialog = HotkeysCheatsheetDialog()
+        labels = [lbl.text() for lbl in dialog.findChildren(QLabel)]
+        joined = ' '.join(labels)
+        for token in ('Insert', '[', ']', 'Mark In', 'Mark Out', 'Enter', 'Start / End'):
+            self.assertIn(token, joined)
         dialog.close()
 
 
@@ -605,4 +679,137 @@ def test_current_subtitle_editor_strips_text_on_set_values(qapp):
     editor.set_values(start='00:00:01,000', end='00:00:03,000', text='\n\nEm cảm ơn ngài\n', original_text='\n\nArigatou gozaimasu\n')
     assert editor.text_edit.toPlainText() == 'Em cảm ơn ngài'
     assert editor.text_original.toPlainText() == 'Arigatou gozaimasu'
+    editor.close()
+
+
+def test_subeditor_quick_filter_chips_badges_filtering_and_minute_combination(qapp):
+    """Kiểm thử 4 Filter Chips: Tất cả / Câu trống / Chồng lấn / Ngắn-Dài, badge trực tiếp và bảo toàn all_segments."""
+    import copy
+    editor = SubtitleEditorWidget()
+    editor.undo_manager = GlobalUndoManager()
+    segments = [
+        {'id': 's1', 'stt': '1', 'start': '00:00:01,000', 'end': '00:00:01,300', 'text': 'Quá ngắn'},             # empty=F, ov=F, dur=T (300ms < 500)
+        {'id': 's2', 'stt': '2', 'start': '00:00:02,000', 'end': '00:00:05,000', 'text': ''},                     # empty=T, ov=T (overlaps s3), dur=F
+        {'id': 's3', 'stt': '3', 'start': '00:00:04,500', 'end': '00:00:12,000', 'text': 'Bị chồng + quá dài'},   # empty=F, ov=T, dur=T (7500ms > 6000)
+        {'id': 's4', 'stt': '4', 'start': '00:01:02,000', 'end': '00:01:04,000', 'text': '[ Chưa có nội dung ]'}, # empty=T, ov=F, dur=F (in min 1..2)
+        {'id': 's5', 'stt': '5', 'start': '00:01:05,000', 'end': '00:01:07,000', 'text': 'Câu chuẩn'},            # all only (in min 1..2)
+    ]
+    editor.all_segments = copy.deepcopy(segments)
+    editor.render_page()
+
+    # Exclusive QButtonGroup + default state + accurate badges
+    assert editor._quality_filter_group.exclusive() is True
+    assert editor.chip_filter_all.isChecked() is True
+    assert editor.chip_filter_all.text() == 'Tất cả (5)'
+    assert editor.chip_filter_empty.text() == 'Câu trống (2)'
+    assert editor.chip_filter_overlap.text() == 'Chồng lấn (2)'
+    assert editor.chip_filter_duration.text() == 'Ngắn / Dài (2)'
+    assert editor.table.rowCount() == 5
+
+    # 1. Empty chip preserves canonical all_segments & original STT
+    editor.chip_filter_empty.click()
+    assert editor._active_quality_filter == 'empty'
+    assert editor.table.rowCount() == 2
+    assert len(editor.all_segments) == 5
+    assert '2' in editor.table.item(0, editor.COL_STT).text()
+    assert '4' in editor.table.item(1, editor.COL_STT).text()
+
+    # 2. Overlap chip shows both segments in overlapping pair
+    editor.chip_filter_overlap.click()
+    assert editor.table.rowCount() == 2
+    assert '2' in editor.table.item(0, editor.COL_STT).text()
+    assert '3' in editor.table.item(1, editor.COL_STT).text()
+
+    # 3. Duration chip (< 500ms or > 6000ms)
+    editor.chip_filter_duration.click()
+    assert editor.table.rowCount() == 2
+    assert '1' in editor.table.item(0, editor.COL_STT).text()
+    assert '3' in editor.table.item(1, editor.COL_STT).text()
+
+    # 4. Combine with minute range filter [1, 2) -> badge counts dynamically scope to minute range!
+    editor.range_start_input.setText('1')
+    editor.range_end_input.setText('2')
+    editor.apply_time_filter()
+    assert editor.chip_filter_all.text() == 'Tất cả (2)'
+    assert editor.chip_filter_empty.text() == 'Câu trống (1)'
+    assert editor.chip_filter_overlap.text() == 'Chồng lấn (0)'
+    assert editor.chip_filter_duration.text() == 'Ngắn / Dài (0)'
+    assert editor.table.rowCount() == 0  # duration filter still active -> 0 in min [1,2)
+
+    editor.chip_filter_empty.click()
+    assert editor.table.rowCount() == 1
+    assert '4' in editor.table.item(0, editor.COL_STT).text()
+
+    # 5. Live badge refresh when text edited & overlaps fixed
+    editor.clear_time_filter()
+    editor.all_segments[1]['text'] = 'Đã gõ chữ'
+    editor.fix_overlaps(mode='keep_prev', all_overlaps=True)
+    assert editor.chip_filter_empty.text() == 'Câu trống (1)'
+    assert editor.chip_filter_overlap.text() == 'Chồng lấn (0)'
+
+    # 6. Loading new segments resets chip back to 'all'
+    editor.load_canonical_segments(
+        [{'id': 'n1', 'start_ms': 1000, 'end_ms': 2500, 'text': 'Mới'}],
+        'new.srt',
+    )
+    assert editor._active_quality_filter == 'all'
+    assert editor.chip_filter_all.isChecked() is True
+    assert editor.chip_filter_all.text() == 'Tất cả (1)'
+    editor.close()
+
+
+def test_subeditor_untranslated_filter_chip_detects_info_cjk_and_full_sub_gen_and_updates_live(qapp):
+    """Chip 'Chưa dịch (N)' lọc đúng câu còn chữ gốc / sau Full Subtitle Gen, loại trừ Câu trống, và tự cập nhật live."""
+    import copy
+
+    editor = SubtitleEditorWidget()
+    editor.undo_manager = GlobalUndoManager()
+    segments = [
+        {'id': 'u1', 'stt': '1', 'start': '00:00:01,000', 'end': '00:00:02,500', 'text': ''},
+        {'id': 'u2', 'stt': '2', 'start': '00:00:03,000', 'end': '00:00:04,500', 'text': '[ Chưa có nội dung ]'},
+        {'id': 'u3', 'stt': '3', 'start': '00:00:05,000', 'end': '00:00:07,000', 'text': 'おはよう', 'original_text': 'おはよう'},
+        {'id': 'u4', 'stt': '4', 'start': '00:00:08,000', 'end': '00:00:10,000', 'text': 'Xin chào ありがとう'},
+        {'id': 'u5', 'stt': '5', 'start': '00:01:02,000', 'end': '00:01:04,000', 'text': 'What is happening here?', 'original_text': 'What is happening here?'},
+        {'id': 'u6', 'stt': '6', 'start': '00:01:05,000', 'end': '00:01:07,000', 'text': 'Chào buổi sáng'},
+    ]
+    editor.all_segments = copy.deepcopy(segments)
+    editor.render_page()
+
+    assert editor.chip_filter_empty.text() == 'Câu trống (2)'
+    assert editor.chip_filter_untranslated.text() == 'Chưa dịch (3)'
+
+    # Clicking 'Chưa dịch (3)' displays only u3, u4, u5 while preserving canonical all_segments
+    editor.chip_filter_untranslated.click()
+    assert editor._active_quality_filter == 'untranslated'
+    assert editor.table.rowCount() == 3
+    assert [editor.table.item(r, editor.COL_STT).text().strip() for r in range(3)] == ['3', '4', '5']
+    assert len(editor.all_segments) == 6
+
+    # Combine with minute time-range filter [1, 2) -> only u5 matches in that minute
+    editor.range_start_input.setText('1')
+    editor.range_end_input.setText('2')
+    editor.apply_time_filter()
+    assert editor.chip_filter_untranslated.text() == 'Chưa dịch (1)'
+    assert editor.table.rowCount() == 1
+    assert editor.table.item(0, editor.COL_STT).text().strip() == '5'
+
+    # Clear minute filter and simulate live Full Subtitle Gen + translation updates
+    editor.clear_time_filter()
+    editor.all_segments[0]['text'] = 'こんにちは'
+    editor.all_segments[0]['original_text'] = 'こんにちは'
+    editor.update_row_text_in_place(0, 'こんにちは')
+    assert editor.chip_filter_empty.text() == 'Câu trống (1)'
+    assert editor.chip_filter_untranslated.text() == 'Chưa dịch (4)'
+
+    editor.all_segments[2]['text'] = 'Chào buổi sáng nhé'
+    editor.update_row_text_in_place(2, 'Chào buổi sáng nhé')
+    assert editor.chip_filter_untranslated.text() == 'Chưa dịch (3)'
+
+    # Loading new segments resets back to 'all'
+    editor.load_canonical_segments(
+        [{'id': 'n1', 'start_ms': 1000, 'end_ms': 2500, 'text': 'Mới'}],
+        'new.srt',
+    )
+    assert editor._active_quality_filter == 'all'
+    assert editor.chip_filter_untranslated.text() == 'Chưa dịch (0)'
     editor.close()

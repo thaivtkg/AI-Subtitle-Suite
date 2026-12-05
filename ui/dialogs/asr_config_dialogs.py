@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QVBoxLayout,
 )
+from ui.theme import Theme
 from ui.widgets.icons import get_icon
 
 
@@ -85,12 +86,12 @@ class _ObsidianSectionDialog(QDialog):
 
         card = QFrame()
         card.setObjectName("AsrConfigDialogCard")
-        card.setStyleSheet("""
-            QFrame#AsrConfigDialogCard {
-                background-color: #131824;
-                border: 1.5px solid rgba(255, 255, 255, 0.12);
-                border-radius: 16px;
-            }
+        card.setStyleSheet(f"""
+            QFrame#AsrConfigDialogCard {{
+                background-color: {Theme.SURFACE};
+                border: 1px solid {Theme.BORDER_MUTED};
+                border-radius: 12px;
+            }}
         """)
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(0, 0, 0, 0)
@@ -99,23 +100,23 @@ class _ObsidianSectionDialog(QDialog):
         header = QFrame()
         header.setObjectName("AsrConfigDialogHeader")
         header.setFixedHeight(48)
-        header.setStyleSheet("""
-            QFrame#AsrConfigDialogHeader {
-                background-color: #1B2232;
-                border-top-left-radius: 15px;
-                border-top-right-radius: 15px;
-                border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-            }
+        header.setStyleSheet(f"""
+            QFrame#AsrConfigDialogHeader {{
+                background-color: {Theme.SURFACE_ELEVATED};
+                border-top-left-radius: 11px;
+                border-top-right-radius: 11px;
+                border-bottom: 1px solid {Theme.BORDER};
+            }}
         """)
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(16, 0, 12, 0)
         header_layout.setSpacing(8)
 
         icon_lbl = QLabel()
-        icon_lbl.setPixmap(get_icon(icon_name, "#38BDF8", 16).pixmap(16, 16))
+        icon_lbl.setPixmap(get_icon(icon_name, Theme.CYAN, 16).pixmap(16, 16))
         title_lbl = QLabel(title)
         title_lbl.setStyleSheet(
-            "font-weight: bold; font-size: 13px; color: #F8FAFC; letter-spacing: 0.4px;"
+            f"font-weight: 600; font-size: 13px; color: {Theme.TEXT_PRIMARY}; letter-spacing: 0.3px;"
         )
 
         btn_close = QPushButton("✕")
@@ -124,10 +125,10 @@ class _ObsidianSectionDialog(QDialog):
         btn_close.setCursor(Qt.PointingHandCursor)
         btn_close.setToolTip("Đóng (Esc)")
         # Đặt rõ min-width/min-height khớp setFixedSize và padding: 0px để không bị global stylesheet bóp hẹp nút ✕
-        btn_close.setStyleSheet("""
-            QPushButton#btn_dialog_close {
+        btn_close.setStyleSheet(f"""
+            QPushButton#btn_dialog_close {{
                 background-color: rgba(255, 255, 255, 0.06);
-                color: #CBD5E1;
+                color: {Theme.TEXT_SECONDARY};
                 border: 1px solid rgba(255, 255, 255, 0.12);
                 border-radius: 6px;
                 font-weight: bold;
@@ -137,12 +138,12 @@ class _ObsidianSectionDialog(QDialog):
                 max-width: 32px;
                 min-height: 28px;
                 max-height: 28px;
-            }
-            QPushButton#btn_dialog_close:hover {
-                background-color: #EF4444;
+            }}
+            QPushButton#btn_dialog_close:hover {{
+                background-color: {Theme.DANGER};
                 color: #FFFFFF;
-                border-color: #EF4444;
-            }
+                border-color: {Theme.DANGER};
+            }}
         """)
         btn_close.clicked.connect(self.accept)
 
@@ -158,7 +159,7 @@ class _ObsidianSectionDialog(QDialog):
         if subtitle:
             sub_lbl = QLabel(subtitle)
             sub_lbl.setWordWrap(True)
-            sub_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent;")
+            sub_lbl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; font-size: 11px; background: transparent;")
             body_layout.addWidget(sub_lbl)
 
         if content_widget is not None:
@@ -199,8 +200,8 @@ class ModelConfigDialog(_ObsidianSectionDialog):
             subtitle="Chọn model Whisper chuẩn hoặc model chuyên ngôn ngữ (Kotoba JA), loại tính toán VRAM và ngôn ngữ nguồn.",
             icon_name="box",
             content_widget=model_widget,
-            width=540,
-            min_height=390,
+            width=610,
+            min_height=400,
             parent=parent,
         )
         self.setObjectName("ModelConfigDialog")

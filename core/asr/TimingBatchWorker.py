@@ -8,7 +8,11 @@ from PySide6.QtCore import QThread, Signal
 
 from core.asr.faster_whisper_service import (
     FasterWhisperService,
+    build_whisper_fallback_candidates,
     ensure_silero_vad_anti_saturation_patch,
+    is_cuda_oom_error,
+    load_whisper_model_with_oom_fallback,
+    release_cuda_memory,
     should_downgrade_to_int8_float16,
 )
 from core.asr.generation_validator import SubtitleGenerationValidator
@@ -17,6 +21,7 @@ from core.asr.timing_run_request import TimingRunRequest
 class TimingBatchWorker(QThread):
     progress_signal = Signal(int, str)
     log_signal = Signal(str)
+    segment_streamed_signal = Signal(dict)
     finished_signal = Signal(list, bool) 
     error_signal = Signal(str)
     effective_compute_signal = Signal(str)
@@ -26,6 +31,7 @@ class TimingBatchWorker(QThread):
         self.request = request
         self.is_cancelled = False
         self._active_chunk_wav = None
+        self.streamed_segments: list[dict] = []
 
     @staticmethod
     def effective_compute_type(device: str, configured: str) -> str:
@@ -114,10 +120,10 @@ class TimingBatchWorker(QThread):
         except Exception:
             return None
 
-    def _extract_valid_sub_ranges(
+    def _extract_valid_segments(
         self, seg, actual_start_ms: int, current_start_ms: int
-    ) -> list[tuple[int, int]]:
-        """Apply speech/language filters and return shifted valid timing ranges."""
+    ) -> list[dict]:
+        """Apply speech/language filters and return shifted valid segments (with optional cleaned text)."""
         if FasterWhisperService.is_high_compression_hallucination(seg):
             return []
         no_speech_prob = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
@@ -125,12 +131,15 @@ class TimingBatchWorker(QThread):
             getattr(self.request, "model_size", ""), True
         )
         max_no_speech = 0.85 if is_distilled else 0.75
-        if no_speech_prob >= max_no_speech:
-            return []
         avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+        is_reverb_preset = str(getattr(self.request, "vad_preset", "") or "") == "cfg9"
+        if no_speech_prob >= max_no_speech:
+            if not (is_reverb_preset and avg_logprob > -0.8):
+                return []
         if avg_logprob <= -1.2 and no_speech_prob >= (0.65 if is_distilled else 0.5):
             return []
         text = str(getattr(seg, "text", "") or "").strip()
+        cleaned_text = text
         target_seg = seg
         if text:
             req_prompt = getattr(self.request, "initial_prompt", None)
@@ -184,13 +193,11 @@ class TimingBatchWorker(QThread):
                 )
 
         split_gap_sec = max(1.0, self.request.min_silence_ms / 1000.0)
-        has_words = bool(
-            [
-                w for w in (getattr(target_seg, "words", None) or [])
-                if getattr(w, "start", None) is not None and getattr(w, "end", None) is not None
-            ]
-        )
-        if has_words:
+        valid_words = [
+            w for w in (getattr(target_seg, "words", None) or [])
+            if getattr(w, "start", None) is not None and getattr(w, "end", None) is not None
+        ]
+        if valid_words:
             sub_ranges = self.split_segment_by_word_gaps(target_seg, split_gap_sec)
         else:
             sub_ranges = self.clip_segment_to_speech_spans(
@@ -210,14 +217,39 @@ class TimingBatchWorker(QThread):
                 float(max_speech),
                 wav_path=getattr(self, "_active_chunk_wav", None),
             )
-        valid_ranges = []
-        for s_start, s_end in sub_ranges:
+        include_text = bool(getattr(self.request, "include_text", False))
+        valid_segments = []
+        for idx, (s_start, s_end) in enumerate(sub_ranges):
             abs_start_ms = int(s_start * 1000) + actual_start_ms
             abs_end_ms = int(s_end * 1000) + actual_start_ms
             if abs_end_ms <= current_start_ms + 250 and current_start_ms > 0:
                 continue
-            valid_ranges.append((abs_start_ms, abs_end_ms))
-        return valid_ranges
+            seg_text = ""
+            if include_text:
+                if len(sub_ranges) == 1:
+                    seg_text = cleaned_text
+                elif valid_words:
+                    piece = "".join(
+                        str(getattr(w, "word", "") or "")
+                        for w in valid_words
+                        if (s_start - 0.02) <= float(w.start) <= (s_end + 0.02)
+                    ).strip()
+                    seg_text = piece or (cleaned_text if idx == 0 else "")
+                else:
+                    seg_text = cleaned_text if idx == 0 else ""
+            valid_segments.append(
+                {"start_ms": abs_start_ms, "end_ms": abs_end_ms, "text": seg_text}
+            )
+        return valid_segments
+
+    def _extract_valid_sub_ranges(
+        self, seg, actual_start_ms: int, current_start_ms: int
+    ) -> list[tuple[int, int]]:
+        """Apply speech/language filters and return shifted valid timing ranges."""
+        return [
+            (item["start_ms"], item["end_ms"])
+            for item in self._extract_valid_segments(seg, actual_start_ms, current_start_ms)
+        ]
 
     def _emit_timing_progress(
         self, done_count: int, stage: str = "", min_pct: int = 0
@@ -388,6 +420,10 @@ class TimingBatchWorker(QThread):
         detected_lang = kwargs.get("language") or "?"
         detected_prob = 0.0
         last_seen_end_s = None
+        last_seen_norm_text = ""
+
+        def _norm_dedup_text(raw: str) -> str:
+            return "".join(ch for ch in str(raw or "").strip().lower() if ch.isalnum())
 
         try:
             with wave.open(chunk_wav, "rb") as src_wf:
@@ -421,14 +457,29 @@ class TimingBatchWorker(QThread):
                         if self.is_cancelled:
                             break
                         shifted = self._shift_segment(raw_seg, offset_sec)
+                        cand_norm_text = _norm_dedup_text(getattr(shifted, "text", ""))
                         if last_seen_end_s is not None and shifted.end <= last_seen_end_s + 0.25:
                             continue
+                        if last_seen_end_s is not None and shifted.start < last_seen_end_s + 0.15:
+                            is_overlap_echo = bool(
+                                cand_norm_text
+                                and last_seen_norm_text
+                                and (
+                                    cand_norm_text == last_seen_norm_text
+                                    or cand_norm_text in last_seen_norm_text
+                                    or last_seen_norm_text in cand_norm_text
+                                )
+                            )
+                            if is_overlap_echo:
+                                continue
                         if last_seen_end_s is not None and shifted.start < last_seen_end_s + 0.05:
+                            clamped_start = last_seen_end_s + 0.05
+                            if float(shifted.end) - clamped_start < 0.35:
+                                continue
                             shifted = self._shift_segment(
                                 shifted, 0.0
                             )
                             from types import SimpleNamespace
-                            clamped_start = last_seen_end_s + 0.05
                             if getattr(shifted, "words", None):
                                 shifted_words = [
                                     w for w in shifted.words
@@ -447,6 +498,8 @@ class TimingBatchWorker(QThread):
                                 words=shifted_words,
                             )
                         last_seen_end_s = max(last_seen_end_s or 0.0, float(shifted.end))
+                        if cand_norm_text:
+                            last_seen_norm_text = cand_norm_text
                         all_segments.append(shifted)
                         if callable(on_segment) and on_segment(shifted):
                             reached_target = True
@@ -484,17 +537,18 @@ class TimingBatchWorker(QThread):
             model_size,
             word_timestamps,
         )
+        is_reverb_preset = str(getattr(self.request, "vad_preset", "") or "") == "cfg9"
         req_hst = getattr(self.request, "hallucination_silence_threshold", None)
-        effective_hst = 1.0 if req_hst is None else float(req_hst)
+        effective_hst = (2.5 if is_reverb_preset else 1.0) if req_hst is None else float(req_hst)
         kwargs = {
             "vad_filter": vad_filter,
             "word_timestamps": effective_word_ts,
-            "temperature": (0.0, 0.2),
-            "best_of": 2,
-            "no_speech_threshold": 0.6,
-            "log_prob_threshold": -1.0,
+            "temperature": (0.0, 0.2, 0.4) if is_reverb_preset else (0.0, 0.2),
+            "best_of": 5 if is_reverb_preset else 2,
+            "no_speech_threshold": 0.80 if is_reverb_preset else 0.6,
+            "log_prob_threshold": -1.2 if is_reverb_preset else -1.0,
             "compression_ratio_threshold": 2.4,
-            "condition_on_previous_text": bool(effective_cond),
+            "condition_on_previous_text": False if is_reverb_preset else bool(effective_cond),
         }
         if FasterWhisperService.is_large_v3_model(model_size):
             kwargs["repetition_penalty"] = 1.1
@@ -598,10 +652,11 @@ class TimingBatchWorker(QThread):
 
     def run(self):
         chunk_wav = None
+        model = None
         self._last_emitted_pct = 0
+        self.streamed_segments = []
         empty_scan_windows = 0
         try:
-            from faster_whisper import WhisperModel
             import torch
             from core.runtime.runtime_paths import RuntimePaths
             from core.project.model_manager import ModelManager
@@ -610,13 +665,15 @@ class TimingBatchWorker(QThread):
             # Chỉ nạp Whisper Model vào RAM/VRAM đúng 1 lần duy nhất cho toàn bộ Batch
             device = "cuda" if torch.cuda.is_available() else "cpu"
             compute_type = self.effective_compute_type(device, self.request.compute_type)
-            if device == "cuda" and compute_type == "float16":
-                downgrade, ratio = should_downgrade_to_int8_float16(0.65)
-                if downgrade:
-                    compute_type = "int8_float16"
-                    self.log_signal.emit(
-                        f"[ASR] VRAM đạt {ratio * 100:.0f}% (>65%) ➔ Tự động chuyển sang int8_float16."
-                    )
+            if device == "cuda":
+                release_cuda_memory()
+                if compute_type == "float16":
+                    downgrade, ratio = should_downgrade_to_int8_float16(0.65)
+                    if downgrade:
+                        compute_type = "int8_float16"
+                        self.log_signal.emit(
+                            f"[ASR] VRAM đạt {ratio * 100:.0f}% (>65%) ➔ Tự động chuyển sang int8_float16."
+                        )
             self.effective_compute_signal.emit(compute_type)
             
             self.log_signal.emit(f"[Batch Worker] Đang tải Model Whisper ({self.request.model_size})...")
@@ -633,13 +690,17 @@ class TimingBatchWorker(QThread):
             ModelManager.ensure_windows_hf_no_symlink()
             safe_model_path = ModelManager.get_model_path_for_inference(self.request.model_size)
             is_offline_local = os.path.isdir(safe_model_path)
-            model = WhisperModel(
+            model, device, loaded_compute = load_whisper_model_with_oom_fallback(
                 safe_model_path,
-                device=device, 
+                device=device,
                 compute_type=compute_type,
                 download_root=str(RuntimePaths.get_models_dir()),
                 local_files_only=is_offline_local,
+                log_fn=self.log_signal.emit,
             )
+            if loaded_compute != compute_type:
+                compute_type = loaded_compute
+                self.effective_compute_signal.emit(compute_type)
 
             vad_filter = self.request.use_vad
 
@@ -664,16 +725,15 @@ class TimingBatchWorker(QThread):
                         self.log_signal.emit(
                             f"[ASR] VRAM đạt {ratio * 100:.0f}% (>65%) ➔ Tự động chuyển sang int8_float16."
                         )
-                        del model
-                        gc.collect()
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        model = WhisperModel(
+                        model = None
+                        release_cuda_memory()
+                        model, device, compute_type = load_whisper_model_with_oom_fallback(
                             safe_model_path,
                             device=device,
                             compute_type=compute_type,
                             download_root=str(RuntimePaths.get_models_dir()),
                             local_files_only=is_offline_local,
+                            log_fn=self.log_signal.emit,
                         )
                         self.effective_compute_signal.emit(compute_type)
 
@@ -690,9 +750,10 @@ class TimingBatchWorker(QThread):
                     min_pct=5,
                 )
 
+                is_reverb_preset = str(getattr(self.request, "vad_preset", "") or "") == "cfg9"
                 audio_filter = FasterWhisperService.build_ffmpeg_audio_filter(
-                    speech_filter=bool(getattr(self.request, "speech_filter", False)),
-                    moan_filter=bool(getattr(self.request, "moan_filter", False)),
+                    speech_filter=False if is_reverb_preset else bool(getattr(self.request, "speech_filter", False)),
+                    moan_filter=False if is_reverb_preset else bool(getattr(self.request, "moan_filter", False)),
                 )
                 cmd = [
                     RuntimePaths.get_ffmpeg_exe(), "-y",
@@ -781,73 +842,36 @@ class TimingBatchWorker(QThread):
                 self.log_signal.emit("[Batch Worker] Đang nhận diện (Infer) âm thanh...")
                 self._emit_timing_progress(len(all_final_segments), "", min_pct=8)
 
-                live_chunk_valid_count = 0
-
-                def _on_live_segment(seg) -> bool:
-                    nonlocal live_chunk_valid_count
-                    ranges = self._extract_valid_sub_ranges(
-                        seg, actual_start_ms, current_start_ms
-                    )
-                    if not ranges:
-                        return False
-                    live_chunk_valid_count += len(ranges)
-                    done_now = min(
-                        self.request.target_segment_count,
-                        len(all_final_segments) + live_chunk_valid_count,
-                    )
-                    self._emit_timing_progress(done_now, "", min_pct=10)
-                    return done_now >= self.request.target_segment_count
-
-                is_music = getattr(self.request, "music_mode", False)
-                lang = getattr(self.request, "language", None)
-                if lang == "Auto Detect":
-                    lang = None
-                if is_music:
-                    self._active_vad_speech_spans = None
-                    # Chế độ Nhạc: Bỏ qua Silero VAD (tránh nuốt câu do nhạc nền), 
-                    # kích hoạt word_timestamps để Whisper tự tách nhịp câu tự nhiên
-                    kwargs = self._build_transcribe_kwargs(
-                        lang,
-                        vad_filter=False,
-                        word_timestamps=True,
-                    )
-                    segments_generator, info = model.transcribe(chunk_wav, **kwargs)
-                    raw_segments = self._collect_segments(
-                        segments_generator, on_segment=_on_live_segment
-                    )
-                elif vad_filter:
-                    raw_segments, info = self._transcribe_with_vad_retry(
-                        model, chunk_wav, language=lang, on_segment=_on_live_segment
-                    )
-                else:
-                    self._active_vad_speech_spans = None
-                    kwargs = self._build_transcribe_kwargs(
-                        lang,
-                        vad_filter=False,
-                        word_timestamps=False,
-                    )
-                    segments_generator, info = model.transcribe(chunk_wav, **kwargs)
-                    raw_segments = self._collect_segments(
-                        segments_generator, on_segment=_on_live_segment
-                    )
-
-                if self.is_cancelled:
-                    return
-
-                # Decoder warnings can shorten a nominal 120s WAV slightly.
-                # Let the next extraction prove EOF instead of ending early.
-                chunk_end_of_source = (audio_duration if audio_duration is not None else info.duration) < (duration_sec - 5.0)
-
-                added_in_chunk = 0
-                last_end_ms_in_chunk = current_start_ms
                 tail_pad_ms = max(0, int(getattr(self.request, "tail_pad_ms", 0) or 0))
                 overlap_gap = max(0, int(getattr(self.request, "overlap_gap_ms", 50) or 0))
-                for seg in raw_segments:
+                added_in_chunk = 0
+                last_end_ms_in_chunk = current_start_ms
+
+                def _append_and_stream(seg) -> bool:
+                    nonlocal added_in_chunk, last_end_ms_in_chunk
                     if self.is_cancelled:
-                        return
-                    for abs_start_ms, abs_end_ms in self._extract_valid_sub_ranges(
+                        return True
+                    extracted = self._extract_valid_segments(
                         seg, actual_start_ms, current_start_ms
-                    ):
+                    )
+                    if not extracted:
+                        return False
+                    for item in extracted:
+                        if len(all_final_segments) >= self.request.target_segment_count:
+                            return True
+                        abs_start_ms = item["start_ms"]
+                        abs_end_ms = item["end_ms"]
+                        if all_final_segments and getattr(self.request, "include_text", False):
+                            prev_seg = all_final_segments[-1]
+                            cur_norm = "".join(ch for ch in str(item.get("text", "") or "").lower() if ch.isalnum())
+                            prev_norm = "".join(ch for ch in str(prev_seg.get("text", "") or "").lower() if ch.isalnum())
+                            if (
+                                cur_norm
+                                and prev_norm
+                                and cur_norm == prev_norm
+                                and abs_start_ms <= int(prev_seg["end_ms"]) + 500
+                            ):
+                                continue
                         if tail_pad_ms > 0:
                             # Đệm nhẹ hai đầu câu để không xén mất phụ âm đầu / trợ từ cuối câu (わ, よ, ね)
                             abs_start_ms = max(0, abs_start_ms - min(60, abs_start_ms))
@@ -856,23 +880,109 @@ class TimingBatchWorker(QThread):
                                 prev_seg = all_final_segments[-1]
                                 min_allowed_start = prev_seg["end_ms"] + overlap_gap
                                 if abs_start_ms < min_allowed_start:
-                                    # Giảm phần tail_pad của câu trước trước khi đẩy mốc đầu câu hiện tại
                                     reclaimed = min(tail_pad_ms, min_allowed_start - abs_start_ms)
                                     prev_seg["end_ms"] = max(prev_seg["start_ms"] + 1, prev_seg["end_ms"] - reclaimed)
                                     abs_start_ms = max(abs_start_ms, prev_seg["end_ms"] + overlap_gap)
                                 if abs_end_ms <= abs_start_ms:
                                     abs_end_ms = abs_start_ms + 1
-                        all_final_segments.append({
+                        finalized = {
                             "start_ms": abs_start_ms,
                             "end_ms": abs_end_ms,
-                            "text": ""
-                        })
+                            "text": item["text"],
+                        }
+                        all_final_segments.append(finalized)
+                        self.streamed_segments = list(all_final_segments)
                         added_in_chunk += 1
                         last_end_ms_in_chunk = abs_end_ms
-                        if len(all_final_segments) >= self.request.target_segment_count:
-                            break
-                    if len(all_final_segments) >= self.request.target_segment_count:
+                        self.segment_streamed_signal.emit(dict(finalized))
+                    self._emit_timing_progress(len(all_final_segments), "", min_pct=10)
+                    return len(all_final_segments) >= self.request.target_segment_count
+
+                is_music = getattr(self.request, "music_mode", False)
+                is_reverb_no_vad = str(getattr(self.request, "vad_preset", "") or "") == "cfg9"
+                lang = getattr(self.request, "language", None)
+                if lang == "Auto Detect":
+                    lang = None
+
+                def _infer_current_chunk():
+                    if is_music or is_reverb_no_vad:
+                        self._active_vad_speech_spans = None
+                        kwargs = self._build_transcribe_kwargs(
+                            lang,
+                            vad_filter=False,
+                            word_timestamps=True,
+                        )
+                        if is_reverb_no_vad:
+                            return self._transcribe_progressive_slices(
+                                model, chunk_wav, kwargs, on_segment=_append_and_stream
+                            )
+                        segments_generator, chunk_info = model.transcribe(chunk_wav, **kwargs)
+                        segs = self._collect_segments(
+                            segments_generator, on_segment=_append_and_stream
+                        )
+                        return segs, chunk_info
+                    if vad_filter:
+                        return self._transcribe_with_vad_retry(
+                            model, chunk_wav, language=lang, on_segment=_append_and_stream
+                        )
+                    self._active_vad_speech_spans = None
+                    kwargs = self._build_transcribe_kwargs(
+                        lang,
+                        vad_filter=False,
+                        word_timestamps=False,
+                    )
+                    segments_generator, chunk_info = model.transcribe(chunk_wav, **kwargs)
+                    segs = self._collect_segments(
+                        segments_generator, on_segment=_append_and_stream
+                    )
+                    return segs, chunk_info
+
+                pre_chunk_len = len(all_final_segments)
+                while True:
+                    try:
+                        raw_segments, info = _infer_current_chunk()
                         break
+                    except Exception as infer_exc:
+                        fallback_chain = (
+                            build_whisper_fallback_candidates(device, compute_type)[1:]
+                            if device == "cuda" and is_cuda_oom_error(infer_exc)
+                            else []
+                        )
+                        if not fallback_chain:
+                            raise
+                        next_device, next_compute = fallback_chain[0]
+                        self.log_signal.emit(
+                            f"[ASR] Tràn VRAM khi nhận diện ({device}/{compute_type}) "
+                            f"➔ Tự động chuyển sang {next_device}/{next_compute}."
+                        )
+                        del all_final_segments[pre_chunk_len:]
+                        self.streamed_segments = list(all_final_segments)
+                        added_in_chunk = 0
+                        last_end_ms_in_chunk = current_start_ms
+                        model = None
+                        release_cuda_memory()
+                        model, device, compute_type = load_whisper_model_with_oom_fallback(
+                            safe_model_path,
+                            device=next_device,
+                            compute_type=next_compute,
+                            download_root=str(RuntimePaths.get_models_dir()),
+                            local_files_only=is_offline_local,
+                            log_fn=self.log_signal.emit,
+                        )
+                        self.effective_compute_signal.emit(compute_type)
+
+                if self.is_cancelled:
+                    return
+
+                # Fallback when a mocked transcribe returns raw_segments without invoking on_segment.
+                if added_in_chunk == 0 and raw_segments:
+                    for seg in raw_segments:
+                        if _append_and_stream(seg):
+                            break
+
+                # Decoder warnings can shorten a nominal 120s WAV slightly.
+                # Let the next extraction prove EOF instead of ending early.
+                chunk_end_of_source = (audio_duration if audio_duration is not None else info.duration) < (duration_sec - 5.0)
 
                 if chunk_end_of_source and len(all_final_segments) < self.request.target_segment_count:
                     is_end_of_source = True
@@ -911,6 +1021,8 @@ class TimingBatchWorker(QThread):
             print(traceback.format_exc())
             
         finally:
+            model = None
+            release_cuda_memory()
             if chunk_wav and os.path.exists(chunk_wav):
                 try:
                     os.remove(chunk_wav)

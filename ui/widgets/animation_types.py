@@ -1,27 +1,42 @@
 from dataclasses import dataclass
 from enum import Enum
 
+
 class SubtitleAppearMode(Enum):
     INSTANT = "instant"
-    FADE = "fade"
-    RISE = "rise"
-    REVEAL = "reveal"
+    WIPE_RIGHT = "wipe_right"
+    CURTAIN_OPEN = "curtain_open"
+    SHUTTER_IN = "shutter_in"
+    GLITCH_SNAP = "glitch_snap"
+    SLIDE_LEFT = "slide_left"
+    DROP_IN = "drop_in"
+
 
 class SubtitleDisappearMode(Enum):
     INSTANT = "instant"
-    FADE = "fade"
-    DROP = "drop"
+    WIPE_OUT = "wipe_out"
+    CURTAIN_CLOSE = "curtain_close"
+    SHUTTER_OUT = "shutter_out"
+    GLITCH_CUT = "glitch_cut"
+    RISE_OUT = "rise_out"
+    SLIDE_RIGHT = "slide_right"
+
 
 class SubtitleTextEffect(Enum):
     NORMAL = "normal"
-    REVEAL = "reveal"
-    HIGHLIGHT = "highlight"
+    SHIMMER = "shimmer"
+    SMOOTH_WORD_FADE = "smooth_word_fade"
+    LEAD_SPARK = "lead_spark"
+    RIBBON_SWEEP = "ribbon_sweep"
+    TYPEWRITER = "typewriter"
+
 
 class SubtitleAnimationState(Enum):
     HIDDEN = "hidden"
     ENTERING = "entering"
     VISIBLE = "visible"
     EXITING = "exiting"
+
 
 @dataclass(frozen=True)
 class SubtitleRenderInput:

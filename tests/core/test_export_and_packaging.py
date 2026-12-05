@@ -1145,6 +1145,43 @@ class TestBatchTranslationWorkflow(unittest.TestCase):
         finally:
             win.page_export.deleteLater()
 
+    def test_tc_batch_11_consecutive_generated_batches_keep_contiguous_start(self):
+        """Khi gen nối tiếp nhiều đợt chưa dịch liền kề (#239..#241 rồi #242..#248), đợt tiếp theo phải bắt đầu từ #239."""
+        win = MainWindow.__new__(MainWindow)
+        segs = [
+            {
+                'stt': str(i),
+                'id': f's{i}',
+                'start': '00:00:00,000',
+                'end': '00:00:01,000',
+                'text': f'Đã dịch câu số {i}' if i <= 238 else f'お姉ちゃんはどこ？ {i}',
+            }
+            for i in range(1, 249)
+        ]
+        win.sub_editor = SimpleNamespace(all_segments=segs)
+        win.page_export = ExportCenterPage()
+        try:
+            # Đợt 1 gen #239..#241 (0-based: 238..240)
+            win._record_latest_generated_indices([238, 239, 240])
+            win._sync_translation_batch_ui()
+            self.assertEqual(win.page_export.spin_batch_start.value(), 239)
+
+            # Đợt 2 gen nối tiếp #242..#248 (0-based: 241..247) khi #239..#241 chưa dịch
+            win._record_latest_generated_indices(list(range(241, 248)))
+            win._sync_translation_batch_ui()
+            self.assertEqual(win.page_export.spin_batch_start.value(), 239)
+            self.assertEqual(win.page_export.spin_batch_count.value(), 5)
+            self.assertIn('Đã dịch 238/248 câu', win.page_export.lbl_batch_progress.text())
+            self.assertIn('Câu #239 đến #243', win.page_export.lbl_batch_progress.text())
+
+            # Nếu có 1 câu sót đơn lẻ ở đầu tập (#50), vẫn không bị kéo lùi về #50
+            segs[49]['text'] = 'あなたがエンピーで'
+            win._sync_translation_batch_ui()
+            self.assertEqual(win.page_export.spin_batch_start.value(), 239)
+            self.assertIn('Đã dịch 237/248 câu', win.page_export.lbl_batch_progress.text())
+        finally:
+            win.page_export.deleteLater()
+
 
 # ============================================================================
 # Merged from: tests/export/test_export_center_remediation.py
@@ -1277,6 +1314,338 @@ def test_softsub_does_not_chain_hardsub_by_default(app, tmp_path):
         with patch('PySide6.QtCore.QTimer.singleShot', side_effect=lambda ms, cb: cb()):
             win._trigger_export_softsub()
             assert not mock_hardsub.called
+
+
+def test_export_center_batch_audio_checkbox_toggles_format_and_preview(app):
+    """ExportCenterPage External Translation Batch card: Audio checkbox toggles format combo, button label & filename preview."""
+    from ui.pages.export_center_page import ExportCenterPage
+
+    page = ExportCenterPage()
+    assert page.chk_batch_export_audio.isChecked() is False
+    assert page.combo_batch_audio_format.isEnabled() is False
+    assert page.btn_export_batch.text() == 'Xuất đợt dịch (SRT)'
+
+    page.update_translation_progress(current_start=136, total_count=138, translated_count=135)
+    assert '136-138.srt' in page.lbl_batch_filename_preview.text()
+    assert '.wav' not in page.lbl_batch_filename_preview.text()
+
+    page.chk_batch_export_audio.setChecked(True)
+    assert page.combo_batch_audio_format.isEnabled() is True
+    assert page.btn_export_batch.text() == 'Xuất đợt dịch (SRT + Audio)'
+    assert '136-138.srt + 136-138.wav' in page.lbl_batch_filename_preview.text()
+
+    page.spin_batch_count.setValue(1)
+    assert '136.srt + 136.wav' in page.lbl_batch_filename_preview.text()
+
+    page.combo_batch_audio_format.setCurrentIndex(1)  # MP3
+    assert '136.srt + 136.mp3' in page.lbl_batch_filename_preview.text()
+
+
+def test_export_batch_single_segment_srt_only_and_with_audio(app, tmp_path):
+    """Exporting 1 sentence via External Translation Batch suggests short STT filename (`7.srt` / `7.wav`) and preserves original timestamps."""
+    win = MainWindow()
+    win.page_export.out_edit.setText(str(tmp_path))
+    win.sub_editor.all_segments = [
+        {'id': f's{i}', 'stt': str(i), 'start': f'00:00:{i:02d},000', 'end': f'00:00:{i + 1:02d},000', 'text': f'Line {i}'}
+        for i in range(1, 7)
+    ] + [
+        {'id': 's7', 'stt': '7', 'start': '00:01:10,500', 'end': '00:01:13,200', 'text': 'こんにちは'},
+    ]
+
+    # 1. Audio checkbox unchecked -> suggests 7.srt and writes SRT only (no video needed)
+    win.page_export.chk_batch_export_audio.setChecked(False)
+    suggested_paths = []
+
+    def _fake_save(_parent, _title, default_path, _flt):
+        suggested_paths.append(default_path)
+        return (default_path, 'SRT Files (*.srt)')
+
+    with patch('PySide6.QtWidgets.QFileDialog.getSaveFileName', side_effect=_fake_save):
+        win._on_export_batch_translation_requested(7, 1)
+
+    assert os.path.basename(suggested_paths[0]) == '7.srt'
+    srt_file = tmp_path / '7.srt'
+    assert srt_file.exists()
+    content = srt_file.read_text(encoding='utf-8')
+    assert '00:01:10,500 --> 00:01:13,200' in content
+    assert 'こんにちは' in content
+    assert not (tmp_path / '7.wav').exists()
+
+    # 2. Audio checkbox checked -> writes 7.wav + 7.srt
+    srt_file.unlink()
+    fake_video = tmp_path / 'clip.mp4'
+    fake_video.write_bytes(b'dummy')
+    win.queue_mgr.add_video(str(fake_video))
+    win.queue_mgr.set_active(str(fake_video))
+    win.page_export.chk_batch_export_audio.setChecked(True)
+    win.page_export.combo_batch_audio_format.setCurrentIndex(0)  # WAV
+
+    captured = {}
+
+    class _ImmediateWorker:
+        def __init__(self, video_path, items, parent=None, **kwargs):
+            captured['items'] = list(items)
+            captured['kwargs'] = dict(kwargs)
+            self._finished_cbs = []
+            self._done_cbs = []
+            self._is_cancelled = False
+            self.finished_signal = MagicMock(connect=lambda cb: self._finished_cbs.append(cb))
+            self.error_signal = MagicMock()
+            self.progress_signal = MagicMock()
+            self.finished = MagicMock(connect=lambda cb: self._done_cbs.append(cb))
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            out_audio = captured['items'][0].output_path
+            with open(out_audio, 'wb') as fh:
+                fh.write(b'RIFF' + b'\x00' * 64)
+            for cb in self._finished_cbs:
+                cb([out_audio])
+            for cb in self._done_cbs:
+                cb()
+
+    with patch('core.media.segment_audio_exporter.SegmentAudioExportWorker', _ImmediateWorker), patch(
+        'PySide6.QtWidgets.QFileDialog.getSaveFileName', side_effect=_fake_save
+    ):
+        win._on_export_batch_translation_requested(7, 1)
+
+    assert captured['kwargs']['merge_output_path'] is None
+    assert os.path.basename(captured['items'][0].output_path) == '7.wav'
+    assert (tmp_path / '7.wav').exists()
+    assert (tmp_path / '7.srt').exists()
+    assert '00:01:10,500 --> 00:01:13,200' in (tmp_path / '7.srt').read_text(encoding='utf-8')
+
+
+def test_export_batch_multiple_segments_merged_preserves_original_srt_timestamps_and_cancel_safe(app, tmp_path):
+    """Multi-sentence batch export with Audio checked merges audio by STT, keeps original SRT timestamps, and leaves no orphan SRT on cancel."""
+    win = MainWindow()
+    fake_video = tmp_path / 'movie.mp4'
+    fake_video.write_bytes(b'dummy')
+    win.queue_mgr.add_video(str(fake_video))
+    win.queue_mgr.set_active(str(fake_video))
+    win.page_export.out_edit.setText(str(tmp_path))
+    win.sub_editor.all_segments = [
+        {'id': 's1', 'stt': '1', 'start': '00:00:01,000', 'end': '00:00:03,000', 'text': 'Đã dịch 1'},
+        {'id': 's2', 'stt': '2', 'start': '00:00:35,200', 'end': '00:00:38,000', 'text': 'おはよう'},
+        {'id': 's3', 'stt': '3', 'start': '00:02:10,000', 'end': '00:02:14,500', 'text': 'こんばんは'},
+    ]
+    win.page_export.chk_batch_export_audio.setChecked(True)
+    win.page_export.combo_batch_audio_format.setCurrentIndex(1)  # MP3
+
+    captured = {}
+
+    class _MergeWorker:
+        cancel_mode = False
+
+        def __init__(self, video_path, items, parent=None, **kwargs):
+            captured['items'] = list(items)
+            captured['kwargs'] = dict(kwargs)
+            self._finished_cbs = []
+            self._done_cbs = []
+            self._is_cancelled = self.cancel_mode
+            self.finished_signal = MagicMock(connect=lambda cb: self._finished_cbs.append(cb))
+            self.error_signal = MagicMock()
+            self.progress_signal = MagicMock()
+            self.finished = MagicMock(connect=lambda cb: self._done_cbs.append(cb))
+
+        def isRunning(self):
+            return False
+
+        def cancel(self):
+            self._is_cancelled = True
+
+        def start(self):
+            if self._is_cancelled:
+                for cb in self._finished_cbs:
+                    cb([])
+            else:
+                out_audio = captured['kwargs']['merge_output_path']
+                with open(out_audio, 'wb') as fh:
+                    fh.write(b'ID3' + b'\x00' * 64)
+                for cb in self._finished_cbs:
+                    cb([out_audio])
+            for cb in self._done_cbs:
+                cb()
+
+    def _accept_default(_parent, _title, default_path, _flt):
+        return (default_path, 'SRT Files (*.srt)')
+
+    # 1. Cancelled audio export must NOT write orphan SRT
+    _MergeWorker.cancel_mode = True
+    with patch('core.media.segment_audio_exporter.SegmentAudioExportWorker', _MergeWorker), patch(
+        'PySide6.QtWidgets.QFileDialog.getSaveFileName', side_effect=_accept_default
+    ), patch('PySide6.QtWidgets.QProgressDialog.show'):
+        win._on_export_batch_translation_requested(2, 2)
+    assert not (tmp_path / '2-3.srt').exists()
+
+    # 2. Successful merged export writes 2-3.mp3 + 2-3.srt with exact original timestamps
+    _MergeWorker.cancel_mode = False
+    with patch('core.media.segment_audio_exporter.SegmentAudioExportWorker', _MergeWorker), patch(
+        'PySide6.QtWidgets.QFileDialog.getSaveFileName', side_effect=_accept_default
+    ), patch('PySide6.QtWidgets.QProgressDialog.show'):
+        win._on_export_batch_translation_requested(2, 2)
+
+    assert [it.stt for it in captured['items']] == [2, 3]
+    assert os.path.basename(captured['kwargs']['merge_output_path']) == '2-3.mp3'
+    assert (tmp_path / '2-3.mp3').exists()
+    srt_path = tmp_path / '2-3.srt'
+    assert srt_path.exists()
+    srt_text = srt_path.read_text(encoding='utf-8')
+    assert '1\n00:00:35,200 --> 00:00:38,000\nおはよう' in srt_text
+    assert '2\n00:02:10,000 --> 00:02:14,500\nこんばんは' in srt_text
+    assert '00:00:00,000' not in srt_text
+
+
+def test_import_batch_applies_new_timing_when_checkbox_checked(app, tmp_path):
+    """When chk_batch_import_apply_timing is checked, batch import updates timing for Pass 1A/1B matched cues without blindly overwriting far cues."""
+    with patch('ui.Gui.load_settings', return_value={}), patch('ui.Gui.save_settings'):
+        win = MainWindow()
+    win.sub_editor.all_segments = [
+        {'id': 's1', 'stt': '1', 'start': '00:00:01,000', 'end': '00:00:03,000', 'text': '元の文1', 'original_text': ''},
+        {'id': 's2', 'stt': '2', 'start': '00:00:05,000', 'end': '00:00:07,000', 'text': '元の文2', 'original_text': ''},
+        {'id': 's3', 'stt': '3', 'start': '00:00:20,000', 'end': '00:00:22,000', 'text': '元の文3', 'original_text': ''},
+    ]
+    assert win.page_export.chk_batch_import_apply_timing.isChecked() is False
+
+    # Cue 1: start shifted +200ms (Pass 1B); Cue 2: start shifted +800ms (>500ms, matched via Pass 1A overlap!);
+    # Cue 3: completely non-overlapping gap cue at 11..13s -> must NOT overwrite s3!
+    edited_srt = tmp_path / 'edited_timing.srt'
+    edited_srt.write_text(
+        '1\n00:00:01,200 --> 00:00:03,800\nBản dịch câu 1\n\n'
+        '2\n00:00:05,800 --> 00:00:07,600\nBản dịch câu 2\n\n'
+        '3\n00:00:11,000 --> 00:00:13,000\nCâu không trùng mốc\n',
+        encoding='utf-8',
+    )
+
+    # 1. Checkbox OFF -> updates text for Cue 1 & Cue 2 while keeping original timing, inserts Cue 3 before s3 without overwriting s3
+    with patch('PySide6.QtWidgets.QFileDialog.getOpenFileName', return_value=(str(edited_srt), 'SRT Files (*.srt)')):
+        win._on_import_batch_translation_requested()
+    assert win.sub_editor.all_segments[0]['text'] == 'Bản dịch câu 1'
+    assert win.sub_editor.all_segments[0]['start'] == '00:00:01,000'
+    assert win.sub_editor.all_segments[0]['end'] == '00:00:03,000'
+    assert win.sub_editor.all_segments[1]['text'] == 'Bản dịch câu 2'
+    assert win.sub_editor.all_segments[1]['start'] == '00:00:05,000'
+    assert len(win.sub_editor.all_segments) == 4
+    assert win.sub_editor.all_segments[2]['text'] == 'Câu không trùng mốc'
+    assert win.sub_editor.all_segments[3]['text'] == '元の文3'
+
+    # 2. Checkbox ON -> applies new start/end for BOTH cue 1 and cue 2 (Pass 1A overlap), does NOT touch s3, and syncs timeline
+    win.page_export.chk_batch_import_apply_timing.setChecked(True)
+    with patch.object(win.timeline_controller, 'sync_from_editor_segments') as mock_sync, patch(
+        'PySide6.QtWidgets.QFileDialog.getOpenFileName', return_value=(str(edited_srt), 'SRT Files (*.srt)')
+    ):
+        win._on_import_batch_translation_requested()
+
+    assert win.sub_editor.all_segments[0]['start'] == '00:00:01,200'
+    assert win.sub_editor.all_segments[0]['end'] == '00:00:03,800'
+    assert win.sub_editor.all_segments[0]['original_text'] == '元の文1'
+    assert win.sub_editor.all_segments[1]['text'] == 'Bản dịch câu 2'
+    assert win.sub_editor.all_segments[1]['start'] == '00:00:05,800'
+    assert win.sub_editor.all_segments[1]['end'] == '00:00:07,600'
+    assert win.sub_editor.all_segments[1]['original_text'] == '元の文2'
+    assert win.sub_editor.all_segments[3]['text'] == '元の文3'
+    assert win.sub_editor.all_segments[3]['start'] == '00:00:20,000'
+    assert mock_sync.called
+    win.close()
+    win.deleteLater()
+
+
+def test_drag_and_drop_srt_anywhere_imports_translation_including_over_text_editor(app, tmp_path):
+    """Dropping 1 or multiple .srt files onto MainWindow or a child QTextEdit imports translations cleanly without pasting file URLs."""
+    from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+
+    win = MainWindow()
+    win.sub_editor.all_segments = [
+        {'id': 's1', 'stt': '1', 'start': '00:00:01,000', 'end': '00:00:03,000', 'text': '元の文1', 'original_text': ''},
+        {'id': 's2', 'stt': '2', 'start': '00:00:05,000', 'end': '00:00:07,000', 'text': '元の文2', 'original_text': ''},
+    ]
+    srt1 = tmp_path / 'batch_1.srt'
+    srt1.write_text('1\n00:00:01,000 --> 00:00:03,000\nBản dịch kéo thả 1\n', encoding='utf-8')
+    srt2 = tmp_path / 'batch_2.srt'
+    srt2.write_text('1\n00:00:05,150 --> 00:00:07,500\nBản dịch kéo thả 2\n', encoding='utf-8')
+
+    # 1. Drop directly on MainWindow with 1 .srt file
+    mime1 = QMimeData()
+    mime1.setUrls([QUrl.fromLocalFile(str(srt1))])
+    drop1 = QDropEvent(QPointF(10, 10), Qt.CopyAction, mime1, Qt.LeftButton, Qt.NoModifier)
+    win.dropEvent(drop1)
+    assert win.sub_editor.all_segments[0]['text'] == 'Bản dịch kéo thả 1'
+    assert win.sub_editor.all_segments[0]['original_text'] == '元の文1'
+    assert win.sub_editor.all_segments[0]['end'] == '00:00:03,000'
+
+    # 2. Drop on child QTextEdit with apply_timing enabled -> intercepted by eventFilter, does NOT paste URL
+    win.page_export.chk_batch_import_apply_timing.setChecked(True)
+    text_editor = win.sub_editor.current_editor.text_edit
+    before_editor_text = text_editor.toPlainText()
+    mime2 = QMimeData()
+    mime2.setUrls([QUrl.fromLocalFile(str(srt2))])
+    enter2 = QDragEnterEvent(QPointF(5, 5).toPoint(), Qt.CopyAction, mime2, Qt.LeftButton, Qt.NoModifier)
+    assert win.eventFilter(text_editor, enter2) is True
+    assert enter2.isAccepted() is True
+
+    drop2 = QDropEvent(QPointF(5, 5), Qt.CopyAction, mime2, Qt.LeftButton, Qt.NoModifier)
+    assert win.eventFilter(text_editor, drop2) is True
+    assert win.sub_editor.all_segments[1]['text'] == 'Bản dịch kéo thả 2'
+    assert win.sub_editor.all_segments[1]['start'] == '00:00:05,150'
+    assert win.sub_editor.all_segments[1]['end'] == '00:00:07,500'
+    assert 'file:///' not in text_editor.toPlainText()
+    assert before_editor_text == before_editor_text
+    win.close()
+
+
+def test_drag_and_drop_srt_creates_missing_timings_and_applies_subtitles(app, tmp_path):
+    """Dropping an external .srt creates new chronological timings for unmatched cues (including on empty projects) and applies their text."""
+    from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+    from PySide6.QtGui import QDropEvent
+
+    win = MainWindow()
+    try:
+        # Case 1: Brand-new open project with 0 timings -> creates all timings from dropped SRT
+        win.project_service = MagicMock()
+        win.project_service.current_project = MagicMock()
+        win.sub_editor.all_segments = []
+
+        fresh_srt = tmp_path / 'fresh.srt'
+        fresh_srt.write_text(
+            '1\n00:00:02,000 --> 00:00:04,500\nCâu mới 1\n\n'
+            '2\n00:00:10,000 --> 00:00:12,000\nCâu mới 2\n',
+            encoding='utf-8',
+        )
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(fresh_srt))])
+        with patch.object(win.timeline_controller, 'sync_from_editor_segments') as mock_sync:
+            win.dropEvent(QDropEvent(QPointF(10, 10), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier))
+        assert [s['text'] for s in win.sub_editor.all_segments] == ['Câu mới 1', 'Câu mới 2']
+        assert [s['start'] for s in win.sub_editor.all_segments] == ['00:00:02,000', '00:00:10,000']
+        assert [s['end'] for s in win.sub_editor.all_segments] == ['00:00:04,500', '00:00:12,000']
+        assert [s['stt'] for s in win.sub_editor.all_segments] == ['1', '2']
+        assert mock_sync.called
+
+        # Case 2: Mixed SRT (1 matching cue updates existing segment, 2 unmatched cues insert in chronological order)
+        existing_id_0 = win.sub_editor.all_segments[0]['id']
+        mixed_srt = tmp_path / 'mixed.srt'
+        mixed_srt.write_text(
+            '1\n00:00:02,100 --> 00:00:04,500\nCâu 1 đã cập nhật\n\n'
+            '2\n00:00:06,000 --> 00:00:08,000\nCâu chèn giữa\n\n'
+            '3\n00:00:15,000 --> 00:00:17,500\nCâu nối cuối\n',
+            encoding='utf-8',
+        )
+        mime2 = QMimeData()
+        mime2.setUrls([QUrl.fromLocalFile(str(mixed_srt))])
+        win.dropEvent(QDropEvent(QPointF(10, 10), Qt.CopyAction, mime2, Qt.LeftButton, Qt.NoModifier))
+
+        segs = win.sub_editor.all_segments
+        assert len(segs) == 4
+        assert [s['stt'] for s in segs] == ['1', '2', '3', '4']
+        assert [s['start'] for s in segs] == ['00:00:02,000', '00:00:06,000', '00:00:10,000', '00:00:15,000']
+        assert [s['text'] for s in segs] == ['Câu 1 đã cập nhật', 'Câu chèn giữa', 'Câu mới 2', 'Câu nối cuối']
+        assert segs[0]['id'] == existing_id_0
+        assert segs[0]['original_text'] == 'Câu mới 1'
+    finally:
+        win.close()
 
 def test_clear_files_cancels_running_worker(app):
     """

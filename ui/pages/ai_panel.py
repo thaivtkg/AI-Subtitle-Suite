@@ -71,7 +71,8 @@ class AIGenerationPanel(QWidget):
         status_layout.addWidget(self.lbl_checkpoint_info)
         layout.addLayout(status_layout)
 
-        self.progress_bar = QProgressBar()
+        from ui.widgets.smooth_progress_bar import SmoothProgressBar
+        self.progress_bar = SmoothProgressBar()
         self.progress_bar.setFixedHeight(12)
         self.progress_bar.setTextVisible(False)
         layout.addWidget(self.progress_bar)

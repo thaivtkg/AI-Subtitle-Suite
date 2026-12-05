@@ -4,13 +4,14 @@ import os
 import re
 import uuid
 
-from PySide6.QtCore import Qt, Signal, QTimer, QEvent, QSize, QMetaMethod
+from PySide6.QtCore import Qt, Signal, QTimer, QEvent, QSize, QMetaMethod, QSignalBlocker
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from ui.widgets.icons import get_icon
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
     QAbstractItemDelegate,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -83,102 +84,89 @@ class CurrentSubtitleEditor(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(6)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(6, 4, 6, 4)
+        root_layout.setSpacing(5)
+
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
 
         self.lbl_title = QLabel("#--")
         self.lbl_title.setObjectName("lbl_current_sub_title")
-        self.lbl_title.setStyleSheet("font-weight: 600; color: #818CF8; min-width: 32px;")
-        layout.addWidget(self.lbl_title)
+        self.lbl_title.setFont(Theme.mono_font(9, bold=True))
+        self.lbl_title.setStyleSheet(f"font-weight: 600; color: {Theme.CYAN}; min-width: 32px;")
+        meta_row.addWidget(self.lbl_title)
         
-        input_style = """
-            QLineEdit {
-                background-color: #151B28;
-                color: #F1F5F9;
-                border: 1px solid #334155;
+        input_style = f"""
+            QLineEdit {{
+                background-color: {Theme.SURFACE_ELEVATED};
+                color: {Theme.TEXT_PRIMARY};
+                border: 1px solid {Theme.BORDER_MUTED};
                 border-radius: 6px;
+                font-family: {Theme.FONT_MONO};
                 font-size: 11px;
                 padding: 2px 4px;
-            }
-            QLineEdit:focus {
-                border: 1px solid #4F46E5;
-                background-color: #1E293B;
-            }
+            }}
+            QLineEdit:focus {{
+                border: 1.5px solid {Theme.CYAN};
+                background-color: {Theme.SURFACE_ELEVATED};
+            }}
         """
 
         self.start_edit = QLineEdit()
         self.start_edit.setObjectName("inp_current_sub_start")
-        self.start_edit.setFixedWidth(95)
+        self.start_edit.setFixedWidth(98)
         self.start_edit.setAlignment(Qt.AlignCenter)
         self.start_edit.setPlaceholderText("00:00:00,000")
         self.start_edit.setStyleSheet(input_style)
-        layout.addWidget(self.start_edit)
+        meta_row.addWidget(self.start_edit)
 
         arrow_lbl = QLabel("→")
         arrow_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED}; font-weight: bold;")
-        layout.addWidget(arrow_lbl)
+        meta_row.addWidget(arrow_lbl)
 
         self.end_edit = QLineEdit()
         self.end_edit.setObjectName("inp_current_sub_end")
-        self.end_edit.setFixedWidth(95)
+        self.end_edit.setFixedWidth(98)
         self.end_edit.setAlignment(Qt.AlignCenter)
         self.end_edit.setPlaceholderText("00:00:00,000")
         self.end_edit.setStyleSheet(input_style)
-        layout.addWidget(self.end_edit)
+        meta_row.addWidget(self.end_edit)
 
         self.lbl_duration = QLabel("0.000s")
         self.lbl_duration.setObjectName("lbl_current_sub_duration")
-        self.lbl_duration.setStyleSheet(f"color: {Theme.TEXT_MUTED}; font-size: 11px; min-width: 42px;")
-        layout.addWidget(self.lbl_duration)
+        self.lbl_duration.setFont(Theme.mono_font(9))
+        self.lbl_duration.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; font-family: {Theme.FONT_MONO}; font-size: 11px; min-width: 46px;")
+        meta_row.addWidget(self.lbl_duration)
 
         # FR-01: Live CPS Sentinel HUD & Smart Natural Split Button
         self.lbl_cps = QLabel("")
         self.lbl_cps.setObjectName("lbl_current_sub_cps")
         self.lbl_cps.setStyleSheet(
-            "color: #F97316; font-size: 11px; font-weight: bold; "
-            "border: 1px solid #F97316; border-radius: 4px; padding: 1px 5px; background: rgba(249, 115, 22, 0.12);"
+            f"color: {Theme.WARNING}; font-family: {Theme.FONT_MONO}; font-size: 11px; font-weight: 600; "
+            f"border: 1px solid {Theme.WARNING}; border-radius: 4px; padding: 1px 6px; background: rgba(245, 158, 11, 0.14);"
         )
         self.lbl_cps.hide()
-        layout.addWidget(self.lbl_cps)
+        meta_row.addWidget(self.lbl_cps)
 
         self.btn_smart_split = QPushButton("Tách câu")
         self.btn_smart_split.setObjectName("btn_smart_split")
-        self.btn_smart_split.setIcon(get_icon("split", "#FDBA74", 14))
+        self.btn_smart_split.setIcon(get_icon("split", Theme.WARNING, 14))
         self.btn_smart_split.setIconSize(QSize(14, 14))
         self.btn_smart_split.setToolTip("Tách câu tự động theo điểm ngắt tự nhiên gần giữa câu nhất")
         self.btn_smart_split.setCursor(Qt.PointingHandCursor)
         self.btn_smart_split.setFixedHeight(26)
         self.btn_smart_split.setStyleSheet(
-            "QPushButton { background-color: rgba(249, 115, 22, 0.15); color: #FDBA74; "
-            "border: 1px solid rgba(249, 115, 22, 0.4); border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; } "
-            "QPushButton:hover { background-color: rgba(249, 115, 22, 0.3); color: #FFFFFF; border-color: #F97316; }"
+            f"QPushButton {{ background-color: rgba(245, 158, 11, 0.14); color: {Theme.WARNING}; "
+            f"border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; }} "
+            f"QPushButton:hover {{ background-color: rgba(245, 158, 11, 0.28); color: {Theme.TEXT_PRIMARY}; border-color: {Theme.WARNING}; }}"
         )
         self.btn_smart_split.hide()
         self.btn_smart_split.clicked.connect(self._on_smart_split_clicked)
-        layout.addWidget(self.btn_smart_split)
+        meta_row.addWidget(self.btn_smart_split)
 
-        self.text_edit = QTextEdit()
-        self.text_edit.setObjectName("txt_current_sub_content")
-        self.text_edit.setPlaceholderText("Nội dung phụ đề...")
-        self.text_edit.document().setDocumentMargin(1)
-        self.text_edit.viewport().setStyleSheet("background: transparent;")
-        self.text_edit.setFixedHeight(36)
-        self.text_edit.setStyleSheet("""
-            QTextEdit#txt_current_sub_content {
-                background-color: #151B28;
-                color: #F1F5F9;
-                border: 1px solid #334155;
-                border-radius: 6px;
-                padding: 4px 6px;
-                font-size: 12px;
-            }
-            QTextEdit#txt_current_sub_content:focus {
-                border: 1px solid #4F46E5;
-                background-color: #1E293B;
-            }
-        """)
-        layout.addWidget(self.text_edit, stretch=1)
+        meta_row.addStretch(1)
 
         # Hidden text_original for backward compatibility
         self.text_original = QTextEdit(self)
@@ -201,15 +189,23 @@ class CurrentSubtitleEditor(QWidget):
                 color: {Theme.TEXT_PRIMARY};
             }}
         """)
-        layout.addWidget(self.chk_boost_audio)
+        meta_row.addWidget(self.chk_boost_audio, alignment=Qt.AlignVCenter)
 
         self.btn_scan = QPushButton("Quét lại")
         self.btn_scan.setObjectName("btn_current_sub_scan")
         self.btn_scan.setProperty("variant", "secondary")
         self.btn_scan.setToolTip("Nhận diện lại âm thanh đoạn này")
+        self.btn_scan.setCursor(Qt.PointingHandCursor)
         self.btn_scan.setFixedHeight(26)
+        self.btn_scan.setStyleSheet(
+            f"QPushButton {{ background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_PRIMARY}; "
+            f"border: 1px solid {Theme.BORDER_MUTED}; border-radius: 6px; padding: 0px 10px; "
+            f"min-height: 24px; max-height: 26px; font-size: 11.5px; font-weight: 600; }} "
+            f"QPushButton:hover {{ background-color: {Theme.SURFACE_SOFT}; border-color: {Theme.CYAN}; color: {Theme.TEXT_PRIMARY}; }} "
+            f"QPushButton:disabled {{ color: {Theme.TEXT_DISABLED}; border-color: {Theme.BORDER}; background-color: {Theme.SURFACE_ELEVATED}; }}"
+        )
         self.btn_scan.clicked.connect(self.scan_requested.emit)
-        layout.addWidget(self.btn_scan)
+        meta_row.addWidget(self.btn_scan, alignment=Qt.AlignVCenter)
 
         self.btn_prev = QPushButton("<")
         self.btn_prev.setFixedSize(26, 26)
@@ -217,12 +213,13 @@ class CurrentSubtitleEditor(QWidget):
         self.btn_prev.setToolTip("Dòng trước (Alt+Left)")
         self.btn_prev.setCursor(Qt.PointingHandCursor)
         self.btn_prev.setStyleSheet(
-            f"QPushButton {{ background-color: {Theme.SURFACE_SOFT}; color: {Theme.TEXT_PRIMARY}; "
-            f"border: 1px solid {Theme.BORDER}; border-radius: 5px; padding: 0px; font-size: 13px; font-weight: bold; }} "
-            f"QPushButton:hover {{ background-color: {Theme.SURFACE}; border-color: #4F46E5; color: #818CF8; }}"
+            f"QPushButton {{ background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_PRIMARY}; "
+            f"border: 1px solid {Theme.BORDER_MUTED}; border-radius: 6px; padding: 0px; "
+            f"min-height: 24px; max-height: 26px; font-size: 13px; font-weight: bold; }} "
+            f"QPushButton:hover {{ background-color: {Theme.SURFACE_SOFT}; border-color: {Theme.CYAN}; color: {Theme.CYAN}; }}"
         )
         self.btn_prev.clicked.connect(self._previous_requested)
-        layout.addWidget(self.btn_prev)
+        meta_row.addWidget(self.btn_prev, alignment=Qt.AlignVCenter)
 
         self.btn_next = QPushButton(">")
         self.btn_next.setFixedSize(26, 26)
@@ -230,12 +227,37 @@ class CurrentSubtitleEditor(QWidget):
         self.btn_next.setToolTip("Dòng sau (Alt+Right)")
         self.btn_next.setCursor(Qt.PointingHandCursor)
         self.btn_next.setStyleSheet(
-            f"QPushButton {{ background-color: {Theme.SURFACE_SOFT}; color: {Theme.TEXT_PRIMARY}; "
-            f"border: 1px solid {Theme.BORDER}; border-radius: 5px; padding: 0px; font-size: 13px; font-weight: bold; }} "
-            f"QPushButton:hover {{ background-color: {Theme.SURFACE}; border-color: #4F46E5; color: #818CF8; }}"
+            f"QPushButton {{ background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_PRIMARY}; "
+            f"border: 1px solid {Theme.BORDER_MUTED}; border-radius: 6px; padding: 0px; "
+            f"min-height: 24px; max-height: 26px; font-size: 13px; font-weight: bold; }} "
+            f"QPushButton:hover {{ background-color: {Theme.SURFACE_SOFT}; border-color: {Theme.CYAN}; color: {Theme.CYAN}; }}"
         )
         self.btn_next.clicked.connect(self._next_requested)
-        layout.addWidget(self.btn_next)
+        meta_row.addWidget(self.btn_next, alignment=Qt.AlignVCenter)
+
+        root_layout.addLayout(meta_row)
+
+        self.text_edit = QTextEdit()
+        self.text_edit.setObjectName("txt_current_sub_content")
+        self.text_edit.setPlaceholderText("Nội dung phụ đề...")
+        self.text_edit.document().setDocumentMargin(1)
+        self.text_edit.viewport().setStyleSheet("background: transparent;")
+        self.text_edit.setFixedHeight(36)
+        self.text_edit.setStyleSheet(f"""
+            QTextEdit#txt_current_sub_content {{
+                background-color: {Theme.SURFACE_ELEVATED};
+                color: {Theme.TEXT_PRIMARY};
+                border: 1px solid {Theme.BORDER_MUTED};
+                border-radius: 6px;
+                padding: 4px 8px;
+                font-size: 12.5px;
+            }}
+            QTextEdit#txt_current_sub_content:focus {{
+                border: 1.5px solid {Theme.CYAN};
+                background-color: {Theme.SURFACE_ELEVATED};
+            }}
+        """)
+        root_layout.addWidget(self.text_edit)
         
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
@@ -431,6 +453,20 @@ class CurrentSubtitleEditor(QWidget):
         self.changed.emit({"start": self.start_edit.text(), "end": self.end_edit.text(), "text": self.text_edit.toPlainText()})
 
 
+class _SubtitleTableWidget(QTableWidget):
+    """QTableWidget preserving multi-row selection when right-clicking a selected row."""
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            idx = self.indexAt(pos)
+            sel_model = self.selectionModel()
+            if idx.isValid() and sel_model is not None and sel_model.isRowSelected(idx.row(), idx.parent()):
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+
 class SubtitleEditorWidget(QWidget):
     COL_STT = 0
     COL_START = 1
@@ -457,6 +493,8 @@ class SubtitleEditorWidget(QWidget):
     segment_split_undone = Signal(str, str, dict)
     segments_merge_applied = Signal(str, str, dict)
     segments_merge_undone = Signal(str, dict, dict)
+    send_to_review_requested = Signal(list)  # snapshot of selected segment IDs
+    mark_review_approved_requested = Signal(list)  # snapshot of selected segment IDs to mark APPROVED in Workspace
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -471,6 +509,8 @@ class SubtitleEditorWidget(QWidget):
         # Display-only time filter. all_segments remains the canonical full source.
         # The filter is expressed as a half-open millisecond interval [start, end).
         self._active_time_range_ms = None
+        self._active_quality_filter = "all"
+        self._review_approved_ids: set[str] = set()
         self._visible_source_indices = []
         self._current_page_source_indices = []
         self.ripple_shift_enabled = True
@@ -478,6 +518,7 @@ class SubtitleEditorWidget(QWidget):
         self.is_rendering = False
         self._is_syncing_ui = False
         self._is_applying_current_editor = False
+        self._selection_anchor_index: int = -1
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
@@ -542,13 +583,21 @@ class SubtitleEditorWidget(QWidget):
         page_layout.addWidget(self.lbl_range_count)
         page_layout.addStretch()
         
+        self.btn_send_to_review = QPushButton("Rà soát")
+        self.btn_send_to_review.setObjectName("btn_send_to_review")
+        self.btn_send_to_review.setIcon(get_icon("check-circle", Theme.CYAN, 13))
+        self.btn_send_to_review.setToolTip("Gửi các câu đang chọn sang tab Rà soát phụ đề (giữ nguyên vùng chọn ở Studio)")
+        self.btn_send_to_review.clicked.connect(self._on_send_to_review_clicked)
+        page_layout.addWidget(self.btn_send_to_review)
+
         self.btn_prev = QPushButton("◀ Trước")
         self.btn_prev.setObjectName("btn_secondary")
         self.btn_prev.clicked.connect(self.prev_page)
         page_layout.addWidget(self.btn_prev)
         
         self.lbl_page = QLabel("1 / 1")
-        self.lbl_page.setStyleSheet(f"font-weight:bold; color:{Theme.CYAN}; padding: 0 10px;")
+        self.lbl_page.setFont(Theme.mono_font(9, bold=True))
+        self.lbl_page.setStyleSheet(f"font-family: {Theme.FONT_MONO}; font-weight: bold; color: {Theme.CYAN}; padding: 0 10px;")
         page_layout.addWidget(self.lbl_page)
         
         self.btn_next = QPushButton("Sau ▶")
@@ -558,17 +607,74 @@ class SubtitleEditorWidget(QWidget):
         
         left_layout.addLayout(page_layout)
 
+        # --- THANH LỌC NHANH (QUICK FILTER CHIPS) ---
+        filter_chips_layout = QHBoxLayout()
+        filter_chips_layout.setContentsMargins(4, 0, 4, 2)
+        filter_chips_layout.setSpacing(6)
+        self._quality_filter_group = QButtonGroup(self)
+        self._quality_filter_group.setExclusive(True)
+        chip_style = (
+            f"QPushButton {{"
+            f"  background-color: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_SECONDARY}; border: 1px solid {Theme.BORDER_MUTED};"
+            f"  border-radius: 10px; padding: 2px 10px; font-size: 11px; font-weight: 600;"
+            f"}}"
+            f"QPushButton:hover {{"
+            f"  background-color: {Theme.SURFACE_SOFT}; border-color: {Theme.TEXT_MUTED}; color: {Theme.TEXT_PRIMARY};"
+            f"}}"
+            f"QPushButton:checked {{"
+            f"  background-color: rgba(56, 189, 248, 0.16); color: {Theme.CYAN}; border: 1px solid {Theme.CYAN};"
+            f"}}"
+            f"QPushButton:checked:hover {{"
+            f"  background-color: rgba(56, 189, 248, 0.24); border-color: {Theme.ACCENT_HOVER}; color: {Theme.TEXT_PRIMARY};"
+            f"}}"
+        )
+        self.chip_filter_all = QPushButton("Tất cả (0)")
+        self.chip_filter_all.setObjectName("chip_filter_all")
+        self.chip_filter_all.setToolTip("Hiển thị toàn bộ phụ đề")
+        self.chip_filter_empty = QPushButton("Câu trống (0)")
+        self.chip_filter_empty.setObjectName("chip_filter_empty")
+        self.chip_filter_empty.setToolTip("Lọc các câu chưa có nội dung hoặc [ Chưa có nội dung ]")
+        self.chip_filter_overlap = QPushButton("Chồng lấn (0)")
+        self.chip_filter_overlap.setObjectName("chip_filter_overlap")
+        self.chip_filter_overlap.setToolTip("Lọc mọi câu tham gia cặp thời gian bị chồng lấn")
+        self.chip_filter_duration = QPushButton("Ngắn / Dài (0)")
+        self.chip_filter_duration.setObjectName("chip_filter_duration")
+        self.chip_filter_duration.setToolTip("Lọc các câu quá ngắn (< 0.5s) hoặc quá dài (> 6.0s)")
+        self.chip_filter_untranslated = QPushButton("Chưa dịch (0)")
+        self.chip_filter_untranslated.setObjectName("chip_filter_untranslated")
+        self.chip_filter_untranslated.setToolTip(
+            "Lọc các câu đã có nội dung nhưng chưa dịch sang Tiếng Việt (còn chữ gốc / sau Full Subtitle)"
+        )
+
+        for mode_key, chip_btn in (
+            ("all", self.chip_filter_all),
+            ("empty", self.chip_filter_empty),
+            ("overlap", self.chip_filter_overlap),
+            ("duration", self.chip_filter_duration),
+            ("untranslated", self.chip_filter_untranslated),
+        ):
+            chip_btn.setCheckable(True)
+            chip_btn.setCursor(Qt.PointingHandCursor)
+            chip_btn.setStyleSheet(chip_style)
+            chip_btn.setProperty("filter_mode", mode_key)
+            self._quality_filter_group.addButton(chip_btn)
+            filter_chips_layout.addWidget(chip_btn)
+            chip_btn.clicked.connect(lambda _checked=False, m=mode_key: self.set_quality_filter(m))
+        self.chip_filter_all.setChecked(True)
+        filter_chips_layout.addStretch()
+        left_layout.addLayout(filter_chips_layout)
+
         self.lbl_range_validation = QLabel("")
         self.lbl_range_validation.setObjectName("subtitleTimeRangeValidation")
         self.lbl_range_validation.setStyleSheet(
-            "color: #ff7373; font-size: 11px; padding-left: 8px;"
+            f"color: {Theme.DANGER}; font-size: 11px; padding-left: 8px;"
         )
         self.lbl_range_validation.setWordWrap(True)
         self.lbl_range_validation.hide()
         left_layout.addWidget(self.lbl_range_validation)
         
         # --- BẢNG DỮ LIỆU (MODERN CARD-ROW DESIGN, EDGE-TO-EDGE) ---
-        self.table = QTableWidget()
+        self.table = _SubtitleTableWidget()
         self.table.setObjectName("table_subtitles")
         self.table.setColumnCount(5)
         self.table.setHorizontalHeaderLabels(["STT", "Bắt đầu", "Kết thúc", "Duration", "Nội dung phụ đề"])
@@ -580,6 +686,7 @@ class SubtitleEditorWidget(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(self.COL_TEXT, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         
         self.table.setShowGrid(False)  # Tắt lưới Excel
         self.table.verticalHeader().hide() # Ẩn cột số thứ tự mặc định
@@ -633,13 +740,13 @@ class SubtitleEditorWidget(QWidget):
         rec_layout.addWidget(self.lbl_scan_recovery_msg, stretch=1)
 
         btn_style = (
-            "QPushButton { background: #1E293B; color: #F8FAFC; border: 1px solid #475569; "
-            "border-radius: 4px; padding: 3px 8px; font-size: 11px; }"
-            "QPushButton:hover { border-color: #4F46E5; color: #FFFFFF; background: #334155; }"
+            f"QPushButton {{ background: {Theme.SURFACE_ELEVATED}; color: {Theme.TEXT_PRIMARY}; border: 1px solid {Theme.BORDER_MUTED}; "
+            f"border-radius: 6px; padding: 3px 8px; font-size: 11px; }}"
+            f"QPushButton:hover {{ border-color: {Theme.CYAN}; color: #FFFFFF; background: {Theme.SURFACE_SOFT}; }}"
         )
         self.btn_force_asr_retry = QPushButton("Tăng âm + Tắt VAD")
         self.btn_force_asr_retry.setObjectName("btn_force_asr_retry")
-        self.btn_force_asr_retry.setIcon(get_icon("volume", "#94A3B8", 14))
+        self.btn_force_asr_retry.setIcon(get_icon("volume", Theme.TEXT_SECONDARY, 14))
         self.btn_force_asr_retry.setCursor(Qt.PointingHandCursor)
         self.btn_force_asr_retry.setToolTip("Ép nhận diện lại phụ đề đoạn này với tăng âm (+6dB) và tắt bộ lọc VAD")
         self.btn_force_asr_retry.setStyleSheet(btn_style)
@@ -648,7 +755,7 @@ class SubtitleEditorWidget(QWidget):
 
         self.btn_manual_type_sub = QPushButton("Nhập tay")
         self.btn_manual_type_sub.setObjectName("btn_manual_type_sub")
-        self.btn_manual_type_sub.setIcon(get_icon("keyboard", "#94A3B8", 14))
+        self.btn_manual_type_sub.setIcon(get_icon("keyboard", Theme.TEXT_SECONDARY, 14))
         self.btn_manual_type_sub.setCursor(Qt.PointingHandCursor)
         self.btn_manual_type_sub.setStyleSheet(btn_style)
         self.btn_manual_type_sub.clicked.connect(self._on_manual_type_recovery_clicked)
@@ -656,7 +763,7 @@ class SubtitleEditorWidget(QWidget):
 
         self.btn_delete_empty_timing = QPushButton("Xóa đoạn này")
         self.btn_delete_empty_timing.setObjectName("btn_delete_empty_timing")
-        self.btn_delete_empty_timing.setIcon(get_icon("trash", "#94A3B8", 14))
+        self.btn_delete_empty_timing.setIcon(get_icon("trash", Theme.TEXT_SECONDARY, 14))
         self.btn_delete_empty_timing.setCursor(Qt.PointingHandCursor)
         self.btn_delete_empty_timing.setStyleSheet(btn_style)
         self.btn_delete_empty_timing.clicked.connect(self._on_delete_recovery_clicked)
@@ -711,9 +818,10 @@ class SubtitleEditorWidget(QWidget):
         self.fix_overlap_btn = QPushButton("Chồng lấn ▾")
         self.fix_overlap_btn.setObjectName("btn_secondary")
         self.fix_overlap_btn.setProperty("variant", "secondary")
-        self.fix_overlap_btn.setIcon(get_icon("zap", "#94A3B8", 14))
+        self.fix_overlap_btn.setIcon(get_icon("zap", Theme.TEXT_SECONDARY, 14))
         self.fix_overlap_btn.setIconSize(QSize(14, 14))
         self.fix_overlap_btn.setEnabled(False)
+        self.fix_overlap_btn.setVisible(False)
         self.fix_overlap_menu = QMenu(self)
         self.action_fix_keep_prev = self.fix_overlap_menu.addAction("Giữ Sub trước, rút Sub sau")
         self.action_fix_keep_next = self.fix_overlap_menu.addAction("Giữ Sub sau, rút Sub trước")
@@ -727,21 +835,21 @@ class SubtitleEditorWidget(QWidget):
 
         self.approve_btn = QPushButton("Chốt Timing")
         self.approve_btn.setProperty("variant", "success")
-        self.approve_btn.setIcon(get_icon("check", "#10B981", 14))
+        self.approve_btn.setIcon(get_icon("check", Theme.BG_APP, 14))
         self.approve_btn.setIconSize(QSize(14, 14))
         self.approve_btn.clicked.connect(self.approve_timing)
         
         self.save_draft_btn = QPushButton("Lưu Draft")
         self.save_draft_btn.setObjectName("btn_secondary")
         self.save_draft_btn.setProperty("variant", "secondary")
-        self.save_draft_btn.setIcon(get_icon("archive", "#94A3B8", 14))
+        self.save_draft_btn.setIcon(get_icon("archive", Theme.TEXT_SECONDARY, 14))
         self.save_draft_btn.setIconSize(QSize(14, 14))
         self.save_draft_btn.clicked.connect(lambda: self.save_draft(silent=False))
         
         self.save_btn = QPushButton("Lưu SRT")
         self.save_btn.setObjectName("btn_secondary")
         self.save_btn.setProperty("variant", "secondary")
-        self.save_btn.setIcon(get_icon("save", "#94A3B8", 14))
+        self.save_btn.setIcon(get_icon("save", Theme.TEXT_SECONDARY, 14))
         self.save_btn.setIconSize(QSize(14, 14))
         self.save_btn.clicked.connect(self.save_srt)
         self.save_draft_btn.clicked.connect(lambda: self.save_requested.emit("draft"))
@@ -772,9 +880,150 @@ class SubtitleEditorWidget(QWidget):
             self.current_index < len(self.all_segments) - 1 and has_selection
         )
 
+    @staticmethod
+    def _parse_bound_ms(raw_val, fallback_ms=None) -> int:
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            return max(0, int(raw_val))
+        if isinstance(raw_val, str):
+            txt = raw_val.strip()
+            if txt:
+                if txt.isdigit():
+                    return max(0, int(txt))
+                parsed = time_str_to_ms(txt)
+                if parsed >= 0:
+                    return parsed
+        if isinstance(fallback_ms, (int, float)) and not isinstance(fallback_ms, bool):
+            return max(0, int(fallback_ms))
+        return 0
+
+    def _segment_start_end_ms(self, seg: dict) -> tuple[int, int]:
+        """Ưu tiên đọc start/end (luôn được Editor & Timeline cập nhật), fallback sang start_ms/end_ms."""
+        start_ms = self._parse_bound_ms(seg.get("start"), seg.get("start_ms"))
+        end_ms = self._parse_bound_ms(seg.get("end"), seg.get("end_ms"))
+        return start_ms, end_ms
+
+    def _normalize_segments(self, segments: list[dict]) -> list[dict]:
+        normalized = []
+        for idx, raw in enumerate(segments or [], start=1):
+            seg = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+            start_ms, end_ms = self._segment_start_end_ms(seg)
+            if not seg.get("id"):
+                seg["id"] = str(uuid.uuid4())
+            else:
+                seg["id"] = str(seg["id"])
+            seg["stt"] = str(idx)
+            seg["start_ms"] = start_ms
+            seg["end_ms"] = end_ms
+            seg["start"] = ms_to_time_str(start_ms)
+            seg["end"] = ms_to_time_str(end_ms)
+            if "text" not in seg or seg["text"] is None:
+                seg["text"] = ""
+            normalized.append(seg)
+        return normalized
+
+    def _compute_quality_filter_sets(self, base_indices: list[int]) -> dict[str, set[int]]:
+        """Phân loại 1 vòng O(N) cho 3 chip lọc nhanh mà không chạm vào all_segments."""
+        n = len(self.all_segments)
+        times = [self._segment_start_end_ms(seg) for seg in self.all_segments]
+        all_overlap_set: set[int] = set()
+        for i in range(n - 1):
+            if times[i][1] > times[i + 1][0]:
+                all_overlap_set.add(i)
+                all_overlap_set.add(i + 1)
+
+        from core.runtime.translation_detector import is_vietnamese_translated
+
+        empty_set: set[int] = set()
+        overlap_set: set[int] = set()
+        duration_set: set[int] = set()
+        untranslated_set: set[int] = set()
+        for idx in base_indices:
+            if not (0 <= idx < n):
+                continue
+            seg = self.all_segments[idx]
+            text = str(seg.get("text", "") or "").strip()
+            is_empty = (not text) or (text == "[ Chưa có nội dung ]")
+            if is_empty:
+                empty_set.add(idx)
+            elif not is_vietnamese_translated(seg):
+                untranslated_set.add(idx)
+            if idx in all_overlap_set:
+                overlap_set.add(idx)
+            s_ms, e_ms = times[idx]
+            dur_ms = e_ms - s_ms
+            if dur_ms < 500 or dur_ms > 6000:
+                duration_set.add(idx)
+        return {
+            "empty": empty_set,
+            "overlap": overlap_set,
+            "duration": duration_set,
+            "untranslated": untranslated_set,
+        }
+
+    def _update_quality_filter_badges(
+        self,
+        base_indices: list[int] | None = None,
+        quality_sets: dict[str, set[int]] | None = None,
+    ):
+        if not hasattr(self, "chip_filter_all"):
+            return
+        if base_indices is None:
+            base_indices = (
+                indices_for_time_range(self.all_segments, self._active_time_range_ms)
+                if self.all_segments
+                else []
+            )
+        if quality_sets is None:
+            quality_sets = (
+                self._compute_quality_filter_sets(base_indices)
+                if base_indices
+                else {"empty": set(), "overlap": set(), "duration": set(), "untranslated": set()}
+            )
+        self.chip_filter_all.setText(f"Tất cả ({len(base_indices)})")
+        self.chip_filter_empty.setText(f"Câu trống ({len(quality_sets['empty'])})")
+        self.chip_filter_overlap.setText(f"Chồng lấn ({len(quality_sets['overlap'])})")
+        self.chip_filter_duration.setText(f"Ngắn / Dài ({len(quality_sets['duration'])})")
+        if hasattr(self, "chip_filter_untranslated"):
+            self.chip_filter_untranslated.setText(
+                f"Chưa dịch ({len(quality_sets.get('untranslated', ()))})"
+            )
+
+    def set_quality_filter(self, mode: str):
+        normalized = mode if mode in ("all", "empty", "overlap", "duration", "untranslated") else "all"
+        btn_map = {
+            "all": getattr(self, "chip_filter_all", None),
+            "empty": getattr(self, "chip_filter_empty", None),
+            "overlap": getattr(self, "chip_filter_overlap", None),
+            "duration": getattr(self, "chip_filter_duration", None),
+            "untranslated": getattr(self, "chip_filter_untranslated", None),
+        }
+        target_btn = btn_map.get(normalized)
+        if target_btn is not None:
+            with QSignalBlocker(target_btn):
+                target_btn.setChecked(True)
+        if self._active_quality_filter != normalized:
+            self._active_quality_filter = normalized
+            self.current_page = 0
+            self.render_page()
+
+    def reset_quality_filter(self):
+        self._active_quality_filter = "all"
+        btn_all = getattr(self, "chip_filter_all", None)
+        if btn_all is not None:
+            with QSignalBlocker(btn_all):
+                btn_all.setChecked(True)
+
     def _get_visible_source_indices(self):
-        """Return source indices matching the active time interval without slicing data."""
-        return indices_for_time_range(self.all_segments, self._active_time_range_ms)
+        """Return source indices matching active time interval + quality filter chip without slicing data."""
+        base_indices = indices_for_time_range(self.all_segments, self._active_time_range_ms)
+        active_filter = getattr(self, "_active_quality_filter", "all")
+        if active_filter == "all":
+            return base_indices
+        quality_sets = self._compute_quality_filter_sets(base_indices)
+        target_set = quality_sets.get(active_filter)
+        if target_set is None:
+            return base_indices
+        return [idx for idx in base_indices if idx in target_set]
 
     def _time_range_duration_limit_ms(self):
         duration_ms = self._video_duration_ms()
@@ -821,7 +1070,7 @@ class SubtitleEditorWidget(QWidget):
             )
         except TimeRangeValidationError as exc:
             self.lbl_range_validation.setStyleSheet(
-                "color: #ff7373; font-size: 11px; padding-left: 8px;"
+                f"color: {Theme.DANGER}; font-size: 11px; padding-left: 8px;"
             )
             self.lbl_range_validation.setText(str(exc))
             self.lbl_range_validation.show()
@@ -854,7 +1103,7 @@ class SubtitleEditorWidget(QWidget):
             )
         except TimeRangeValidationError as exc:
             self.lbl_range_validation.setStyleSheet(
-                "color: #ff7373; font-size: 11px; padding-left: 8px;"
+                f"color: {Theme.DANGER}; font-size: 11px; padding-left: 8px;"
             )
             self.lbl_range_validation.setText(str(exc))
             self.lbl_range_validation.show()
@@ -967,6 +1216,8 @@ class SubtitleEditorWidget(QWidget):
             if abs_idx >= 0:
                 self.all_segments[abs_idx]["start"] = ms_to_time_str(new_start_ms)
                 self.all_segments[abs_idx]["end"] = ms_to_time_str(new_end_ms)
+                self.all_segments[abs_idx]["start_ms"] = int(new_start_ms)
+                self.all_segments[abs_idx]["end_ms"] = int(new_end_ms)
 
                 row = self._get_row_by_source_index(abs_idx)
                 if row >= 0:
@@ -978,6 +1229,71 @@ class SubtitleEditorWidget(QWidget):
                         self._set_table_item(row, self.COL_DUR, f"{dur_ms / 1000:.3f} s")
                     finally:
                         self.table.blockSignals(False)
+
+    def _apply_stt_cell_visuals(self, item_id: QTableWidgetItem, seg: dict, issues=()) -> None:
+        """Format STT cell with review-approved check, validation issues, and style preset cues."""
+        base_stt = str(seg.get("stt", "") or "").strip()
+        if not base_stt:
+            g_idx = item_id.data(Qt.UserRole + 1)
+            base_stt = str(int(g_idx) + 1) if isinstance(g_idx, int) else ""
+        text = base_stt
+        tips: list[str] = []
+        fg = QColor(Theme.TEXT_SECONDARY)
+        bg = QColor(0, 0, 0, 0)
+
+        seg_id = str(seg.get("id") or "")
+        is_approved = bool(seg_id and seg_id in self._review_approved_ids)
+        if is_approved:
+            text = f"✓ {text}"
+            fg = QColor("#4ADE80")
+            bg = QColor(34, 197, 94, 28)
+            tips.append("✓ Đã rà soát Đạt")
+
+        if issues:
+            has_error = any(issue.severity is Severity.ERROR for issue in issues)
+            text = f"{'❌' if has_error else '⚠'} {text}"
+            tips.extend(f"- {issue.message}" for issue in issues)
+
+        preset = str(seg.get("style_preset") or "normal").lower().strip()
+        if preset == "loud":
+            text = f"⚡ {text}"
+            bg = QColor(255, 230, 0, 22)
+            tips.append("Style: Nhấn mạnh (Loud)")
+        elif preset == "whisper":
+            text = f"🤫 {text}"
+            tips.append("Style: Thì thầm (Whisper)")
+        elif preset == "custom":
+            text = f"🎨 {text}"
+            bg = QColor(56, 189, 248, 22)
+            tips.append("Style: Tùy chỉnh (Custom)")
+
+        item_id.setText(text)
+        item_id.setForeground(fg)
+        item_id.setBackground(bg)
+        item_id.setToolTip("\n".join(tips))
+
+    def set_review_approved_ids(self, approved_ids) -> None:
+        """Update Workspace review-approved badges in-place without disturbing selection or cursor."""
+        new_set = {str(sid) for sid in (approved_ids or ()) if str(sid)}
+        if new_set == self._review_approved_ids:
+            return
+        self._review_approved_ids = new_set
+        if not self.all_segments or self.table.rowCount() == 0:
+            return
+        all_issues = SubtitleValidator.validate_all(self.all_segments, self._video_duration_ms())
+        self.table.blockSignals(True)
+        try:
+            for row in range(self.table.rowCount()):
+                item_id = self.table.item(row, self.COL_STT)
+                if item_id is None:
+                    continue
+                g_idx = item_id.data(Qt.UserRole + 1)
+                if not isinstance(g_idx, int) or not (0 <= g_idx < len(self.all_segments)):
+                    continue
+                self._apply_stt_cell_visuals(item_id, self.all_segments[g_idx], all_issues.get(g_idx, []))
+        finally:
+            self.table.blockSignals(False)
+        self.table.viewport().update()
 
     def refresh_table(self):
         """Alias for render_page to safely update and refresh table view."""
@@ -996,6 +1312,10 @@ class SubtitleEditorWidget(QWidget):
             self.lbl_page.setText("1 / 1")
             self.lbl_range_count.setText("0 / 0 phụ đề")
             self.lbl_range_count.setToolTip("")
+            self._update_quality_filter_badges(
+                [],
+                {"empty": set(), "overlap": set(), "duration": set(), "untranslated": set()},
+            )
             self.btn_prev.setEnabled(False)
             self.btn_next.setEnabled(False)
             self.table.clearSelection()
@@ -1005,7 +1325,15 @@ class SubtitleEditorWidget(QWidget):
             return
 
         # This mapping is display-only. all_segments is never replaced or sliced.
-        self._visible_source_indices = self._get_visible_source_indices()
+        base_indices = indices_for_time_range(self.all_segments, self._active_time_range_ms)
+        quality_sets = self._compute_quality_filter_sets(base_indices)
+        self._update_quality_filter_badges(base_indices, quality_sets)
+        active_filter = getattr(self, "_active_quality_filter", "all")
+        if active_filter in quality_sets:
+            target_set = quality_sets[active_filter]
+            self._visible_source_indices = [idx for idx in base_indices if idx in target_set]
+        else:
+            self._visible_source_indices = base_indices
         visible_count = len(self._visible_source_indices)
         total_count = len(self.all_segments)
         count_text = f"{visible_count} / {total_count} phụ đề"
@@ -1059,16 +1387,15 @@ class SubtitleEditorWidget(QWidget):
             end_text = self.ms_to_time_str(end_raw) if isinstance(end_raw, (int, float)) else str(end_raw or "00:00:00,000")
             item_id = QTableWidgetItem(str(seg.get('stt', global_index + 1)))
             item_id.setTextAlignment(Qt.AlignCenter)
+            item_id.setFont(Theme.mono_font(9, bold=True))
+            item_id.setForeground(QColor(Theme.TEXT_SECONDARY))
             item_id.setFlags(item_id.flags() & ~Qt.ItemIsEditable)
             # Store the identity and canonical index on the item; never infer identity
             # from a row number after filtering or pagination.
             item_id.setData(Qt.UserRole, seg.get("id"))
             item_id.setData(Qt.UserRole + 1, global_index)
             issues = all_issues.get(global_index, [])
-            if issues:
-                has_error = any(issue.severity is Severity.ERROR for issue in issues)
-                item_id.setText(f"{'❌' if has_error else '⚠'} {item_id.text()}")
-                item_id.setToolTip("\n".join(f"- {issue.message}" for issue in issues))
+            self._apply_stt_cell_visuals(item_id, seg, issues)
 
             self.table.setItem(row, self.COL_STT, item_id)
             self._set_table_item(row, self.COL_START, start_text)
@@ -1110,13 +1437,68 @@ class SubtitleEditorWidget(QWidget):
         self._load_current_editor()
         self.sync_to_controller()
         self.check_overlaps()
-        if 0 <= self.current_index < len(self.all_segments):
+        ctrl = getattr(self, "selection_controller", None)
+        ctrl_indices = (
+            sorted(
+                {
+                    int(i)
+                    for i in (getattr(ctrl, "selected_indices", None) or ())
+                    if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(self.all_segments)
+                }
+            )
+            if ctrl is not None
+            else []
+        )
+        if len(ctrl_indices) > 1:
+            from PySide6.QtCore import QItemSelectionModel
+
+            self.table.blockSignals(True)
+            self.table.clearSelection()
+            for idx in ctrl_indices:
+                row = self._get_row_by_source_index(idx)
+                if row >= 0:
+                    self.table.selectionModel().select(
+                        self.table.model().index(row, 0),
+                        QItemSelectionModel.Select | QItemSelectionModel.Rows,
+                    )
+            self.table.blockSignals(False)
+        elif 0 <= self.current_index < len(self.all_segments):
             row = self._get_row_by_source_index(self.current_index)
             if row >= 0:
                 self.table.blockSignals(True)
                 self.table.selectRow(row)
                 self.table.blockSignals(False)
         self.is_rendering = False
+
+    def update_row_text_in_place(self, source_index: int, text: str) -> None:
+        """Cập nhật tức thì ô nội dung trên bảng & CurrentSubtitleEditor mà không phá vùng chọn nhiều dòng."""
+        clean_text = str(text or "").strip()
+        row = self._get_row_by_source_index(source_index)
+        if 0 <= row < self.table.rowCount():
+            self.table.blockSignals(True)
+            try:
+                display_text = clean_text if clean_text else "[ Chưa có nội dung ]"
+                text_item = QTableWidgetItem(display_text)
+                text_item.setTextAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+                if not clean_text:
+                    text_item.setForeground(QColor(Theme.TEXT_DISABLED))
+                    font = text_item.font()
+                    font.setItalic(True)
+                    text_item.setFont(font)
+                self.table.setItem(row, self.COL_TEXT, text_item)
+            finally:
+                self.table.blockSignals(False)
+            self.table.viewport().update()
+        if self.current_index == source_index and hasattr(self, "current_editor"):
+            te = self.current_editor.text_edit
+            te.blockSignals(True)
+            try:
+                te.setPlainText(clean_text)
+            finally:
+                te.blockSignals(False)
+            if hasattr(self.current_editor, "update_cps_display"):
+                self.current_editor.update_cps_display()
+        self._update_quality_filter_badges()
 
     def _video_duration_ms(self):
         try:
@@ -1141,6 +1523,11 @@ class SubtitleEditorWidget(QWidget):
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
         if col in (self.COL_STT, self.COL_START, self.COL_END, self.COL_DUR):
             item.setTextAlignment(Qt.AlignCenter)
+            item.setFont(Theme.mono_font(9))
+            if col in (self.COL_START, self.COL_END):
+                item.setForeground(QColor(Theme.TEXT_SECONDARY))
+            elif col == self.COL_DUR:
+                item.setForeground(QColor(Theme.TEXT_MUTED))
         self.table.setItem(row, col, item)
 
     def sync_to_controller(self):
@@ -1156,8 +1543,10 @@ class SubtitleEditorWidget(QWidget):
                 end_ms = seg.get('end_ms', 0)
             raw_text = seg['text']
             if not raw_text.strip() or raw_text == "[ Chưa có nội dung ]": raw_text = "[ Chưa có nội dung ]"
-            try: stt = int(seg['stt'])
-            except: stt = 0
+            try:
+                stt = int(seg['stt'])
+            except (ValueError, TypeError):
+                stt = 0
             data.append((start_ms, end_ms, raw_text, stt))
         self.live_edit_applied.emit(data)
 
@@ -1254,6 +1643,10 @@ class SubtitleEditorWidget(QWidget):
                     indices.add(idx)
         return sorted(list(indices))
 
+    def get_selected_source_indices(self) -> list[int]:
+        """Public alias cho `_get_selected_source_indices()`."""
+        return self._get_selected_source_indices()
+
     def get_selected_or_current_indices(self) -> list[int]:
         """Lấy danh sách index nguồn đang được chọn (nhiều câu) hoặc câu hiện tại (đơn lẻ)."""
         selected = self._get_selected_source_indices()
@@ -1263,22 +1656,59 @@ class SubtitleEditorWidget(QWidget):
             return [self.current_index]
         return []
 
+    def resolve_review_ids_for_indices(self, indices) -> list[str]:
+        """Resolve canonical stable segment IDs for Review without mutating Studio data."""
+        from core.review.preview_range_planner import segment_stable_id
+
+        segs = self.all_segments or ()
+        ordered = sorted({int(i) for i in (indices or ()) if 0 <= int(i) < len(segs)})
+        ids: list[str] = []
+        seen: set[str] = set()
+        for idx in ordered:
+            sid = segment_stable_id(segs[idx], idx)
+            if sid and sid not in seen:
+                seen.add(sid)
+                ids.append(sid)
+        return ids
+
+    def _validate_snapshot_review_ids(self, snapshot_ids: list[str]) -> list[str]:
+        """Filter snapshot IDs against current live segments without changing Studio selection."""
+        from core.review.preview_range_planner import segment_stable_id
+
+        live_ids = {
+            segment_stable_id(seg, i)
+            for i, seg in enumerate(self.all_segments or ())
+        }
+        return [sid for sid in snapshot_ids if sid in live_ids]
+
     def _show_table_context_menu(self, pos):
         """Menu chuột phải nhận diện âm thanh, dịch AI, đổi Style hoặc Quét lại âm lượng cho các dòng đang chọn."""
         row = self.table.rowAt(pos.y())
         selected_indices = self._get_selected_source_indices()
-        if row >= 0:
-            clicked_idx = self._source_index_for_row(row)
-            if 0 <= clicked_idx < len(self.all_segments):
-                if clicked_idx not in selected_indices:
-                    selected_indices = [clicked_idx]
+        clicked_idx = self._source_index_for_row(row) if row >= 0 else -1
+        if 0 <= clicked_idx < len(self.all_segments):
+            if clicked_idx not in selected_indices:
+                selected_indices = [clicked_idx]
+        ctrl = getattr(self, "selection_controller", None)
+        if ctrl is not None:
+            ctrl_indices = sorted(
+                i
+                for i in (getattr(ctrl, "selected_indices", None) or ())
+                if 0 <= i < len(self.all_segments)
+            )
+            if (
+                len(ctrl_indices) > len(selected_indices)
+                and set(selected_indices).issubset(set(ctrl_indices))
+                and (clicked_idx < 0 or clicked_idx in ctrl_indices)
+            ):
+                selected_indices = ctrl_indices
         if not selected_indices:
             selected_indices = self.get_selected_or_current_indices()
         if not selected_indices:
             from PySide6.QtWidgets import QMenu
             menu = QMenu(self)
             act_add_playhead = menu.addAction("Tạo câu phụ đề mới tại Playhead")
-            act_add_playhead.setIcon(get_icon("plus", "#94A3B8", 14))
+            act_add_playhead.setIcon(get_icon("plus", Theme.TEXT_SECONDARY, 14))
             action = menu.exec(self.table.viewport().mapToGlobal(pos))
             if action == act_add_playhead:
                 self.manual_add_requested.emit(-1)
@@ -1289,31 +1719,56 @@ class SubtitleEditorWidget(QWidget):
         menu = QMenu(self)
 
         act_insert_after = menu.addAction("Chèn câu mới ngay sau câu này")
-        act_insert_after.setIcon(get_icon("plus", "#94A3B8", 14))
+        act_insert_after.setIcon(get_icon("plus", Theme.TEXT_SECONDARY, 14))
         act_add_playhead = menu.addAction("Tạo câu phụ đề mới tại Playhead")
-        act_add_playhead.setIcon(get_icon("plus", "#94A3B8", 14))
+        act_add_playhead.setIcon(get_icon("plus", Theme.TEXT_SECONDARY, 14))
         menu.addSeparator()
 
-        # 1. Nhận diện âm thanh Whisper, Gộp câu và Xóa câu
-        act_merge = None
+        # 1. Nhận diện âm thanh Whisper, Gửi Rà soát phụ đề, Đánh dấu Đạt và Xóa câu
+        review_snapshot_ids = self.resolve_review_ids_for_indices(selected_indices)
+        review_tooltip = "Gửi phạm vi sang tab Rà soát phụ đề — không xóa hay di chuyển câu khỏi Studio"
+        approve_tooltip = "Đánh dấu Đạt trực tiếp tại Video Workspace mà không cần chuyển sang tab Rà soát"
         if count > 1:
             act_asr = menu.addAction(f"Nhận diện âm thanh Whisper ({count} câu đã chọn)")
-            act_asr.setIcon(get_icon("mic", "#94A3B8", 14))
-            act_merge = menu.addAction(f"Gộp {count} câu đã chọn (Ctrl+M)")
-            act_merge.setIcon(get_icon("layers", "#94A3B8", 14))
+            act_asr.setIcon(get_icon("mic", Theme.TEXT_SECONDARY, 14))
+            act_review = menu.addAction(
+                f"Gửi {len(review_snapshot_ids)} câu đã chọn sang Rà soát phụ đề"
+            )
+            act_review.setIcon(get_icon("check-circle", Theme.CYAN, 14))
+            act_review.setToolTip(review_tooltip)
+            act_review.setEnabled(bool(review_snapshot_ids))
+            act_approve = menu.addAction(f"Đánh dấu Đạt ({len(review_snapshot_ids)} câu)")
+            act_approve.setIcon(get_icon("check", "#4ADE80", 14))
+            act_approve.setToolTip(approve_tooltip)
+            act_approve.setEnabled(bool(review_snapshot_ids))
         else:
             act_asr = menu.addAction("Nhận diện âm thanh câu này")
-            act_asr.setIcon(get_icon("mic", "#94A3B8", 14))
-            if selected_indices[0] < len(self.all_segments) - 1:
-                act_merge = menu.addAction("Gộp với câu tiếp theo (Ctrl+M)")
-                act_merge.setIcon(get_icon("layers", "#94A3B8", 14))
+            act_asr.setIcon(get_icon("mic", Theme.TEXT_SECONDARY, 14))
+            act_review = menu.addAction("Gửi câu này sang Rà soát phụ đề")
+            act_review.setIcon(get_icon("check-circle", Theme.CYAN, 14))
+            act_review.setToolTip(review_tooltip)
+            act_review.setEnabled(bool(review_snapshot_ids))
+            act_approve = menu.addAction("Đánh dấu Đạt")
+            act_approve.setIcon(get_icon("check", "#4ADE80", 14))
+            act_approve.setToolTip(approve_tooltip)
+            act_approve.setEnabled(bool(review_snapshot_ids))
+
+        menu.addSeparator()
+        style_menu = menu.addMenu("Đổi Style phụ đề")
+        style_menu.setIcon(get_icon("sliders", Theme.TEXT_SECONDARY, 14))
+        act_style_normal = style_menu.addAction("Normal (Mặc định)")
+        act_style_loud = style_menu.addAction("⚡ Loud (Nhấn mạnh)")
+        act_style_whisper = style_menu.addAction("🤫 Whisper (Thì thầm)")
+        act_style_custom = style_menu.addAction("🎨 Custom (Tùy chỉnh)")
+        style_menu.addSeparator()
+        act_reanalyze_style = style_menu.addAction("🔊 Phân tích lại âm lượng (Loud / Whisper)")
 
         menu.addSeparator()
         delete_label = (
             f"Xóa {count} câu đã chọn (Delete)" if count > 1 else "Xóa câu này (Delete)"
         )
         act_delete = menu.addAction(delete_label)
-        act_delete.setIcon(get_icon("trash", "#F87171", 14))
+        act_delete.setIcon(get_icon("trash", Theme.DANGER, 14))
 
         action = menu.exec(self.table.viewport().mapToGlobal(pos))
         if action == act_insert_after:
@@ -1325,13 +1780,110 @@ class SubtitleEditorWidget(QWidget):
             self.manual_add_requested.emit(-1)
         elif action == act_asr:
             self.batch_scan_requested.emit(selected_indices)
-        elif act_merge is not None and action == act_merge:
-            self.trigger_merge(explicit_indices=selected_indices)
+        elif action == act_review:
+            valid_ids = self._validate_snapshot_review_ids(review_snapshot_ids)
+            if valid_ids:
+                self.send_to_review_requested.emit(valid_ids)
+        elif action == act_approve:
+            valid_ids = self._validate_snapshot_review_ids(review_snapshot_ids)
+            if valid_ids:
+                self.mark_review_approved_requested.emit(valid_ids)
+        elif action == act_style_normal:
+            self._set_style_preset_for_indices(selected_indices, "normal")
+        elif action == act_style_loud:
+            self._set_style_preset_for_indices(selected_indices, "loud")
+        elif action == act_style_whisper:
+            self._set_style_preset_for_indices(selected_indices, "whisper")
+        elif action == act_style_custom:
+            self._set_style_preset_for_indices(selected_indices, "custom")
+        elif action == act_reanalyze_style:
+            self._on_reanalyze_audio_style_clicked(selected_indices)
         elif action == act_delete:
             if self.isSignalConnected(QMetaMethod.fromSignal(self.delete_requested)):
                 self.delete_requested.emit(list(selected_indices))
             else:
                 self.trigger_delete(explicit_indices=selected_indices)
+
+    def _set_style_preset_for_indices(self, indices: list[int], new_preset: str):
+        """Thay đổi style preset có hỗ trợ hoàn tác Undo/Redo."""
+        from core.subtitle.edit_style_command import EditStyleCommand
+
+        preset_clean = (new_preset or "normal").lower().strip()
+        changes = []
+        for idx in indices:
+            if 0 <= idx < len(self.all_segments):
+                old_p = str(self.all_segments[idx].get("style_preset") or "normal").lower().strip()
+                if old_p != preset_clean:
+                    changes.append({"index": idx, "old_preset": old_p, "new_preset": preset_clean})
+        if not changes:
+            return
+        cmd = EditStyleCommand(changes, self.all_segments)
+        if self.undo_manager is not None:
+            self.undo_manager.push(cmd)
+        else:
+            cmd.redo()
+        self.render_page()
+        self.live_edit_applied.emit(self.all_segments)
+        main_win = self.window()
+        if hasattr(main_win, "video_player") and main_win.video_player and hasattr(main_win.video_player, "refresh_current_subtitle"):
+            main_win.video_player.refresh_current_subtitle()
+        if hasattr(main_win, "inspector_panel") and hasattr(main_win.inspector_panel, "set_current_preset"):
+            main_win.inspector_panel.set_current_preset(preset_clean)
+        if hasattr(main_win, "project_service") and main_win.project_service:
+            main_win.project_service.mark_dirty()
+
+    def _on_reanalyze_audio_style_clicked(self, target_indices: list[int]):
+        """Phân tích lại năng lượng âm thanh cho các câu được chọn để gán Normal / Loud / Whisper."""
+        main_win = self.window()
+        video_path = main_win.get_current_video_path() if hasattr(main_win, "get_current_video_path") else None
+        if not video_path or not os.path.exists(video_path):
+            Toast.show_warning(main_win, "Chưa có video nguồn để phân tích âm lượng.")
+            return
+        try:
+            from core.subtitle.audio_energy_analyzer import AudioEnergyAnalyzer
+            from core.subtitle.edit_style_command import EditStyleCommand
+
+            peaks = AudioEnergyAnalyzer.get_peaks_data(video_path)
+            valid_indices = [i for i in target_indices if 0 <= i < len(self.all_segments)]
+            if not valid_indices:
+                return
+            old_presets = {
+                i: str(self.all_segments[i].get("style_preset") or "normal").lower().strip()
+                for i in valid_indices
+            }
+            AudioEnergyAnalyzer.analyze_segments(peaks, self.all_segments, target_indices=valid_indices)
+            changes = [
+                {
+                    "index": i,
+                    "old_preset": old_presets[i],
+                    "new_preset": str(self.all_segments[i].get("style_preset") or "normal").lower().strip(),
+                }
+                for i in valid_indices
+                if old_presets[i] != str(self.all_segments[i].get("style_preset") or "normal").lower().strip()
+            ]
+            if changes:
+                # Khôi phục trạng thái cũ trước khi push để GlobalUndoManager thực thi redo chuẩn
+                for ch in changes:
+                    self.all_segments[ch["index"]]["style_preset"] = ch["old_preset"]
+                cmd = EditStyleCommand(changes, self.all_segments, text="Phân tích lại Style theo âm lượng")
+                if self.undo_manager is not None:
+                    self.undo_manager.push(cmd)
+                else:
+                    cmd.redo()
+                self.render_page()
+                self.live_edit_applied.emit(self.all_segments)
+                if hasattr(main_win, "video_player") and main_win.video_player and hasattr(main_win.video_player, "refresh_current_subtitle"):
+                    main_win.video_player.refresh_current_subtitle()
+                if hasattr(main_win, "inspector_panel") and hasattr(main_win.inspector_panel, "set_current_preset"):
+                    curr_idx = self.current_index if 0 <= self.current_index < len(self.all_segments) else valid_indices[0]
+                    main_win.inspector_panel.set_current_preset(self.all_segments[curr_idx].get("style_preset", "normal"))
+                if hasattr(main_win, "project_service") and main_win.project_service:
+                    main_win.project_service.mark_dirty()
+                Toast.show_success(main_win, f"Đã phân tích lại âm lượng và cập nhật Style cho {len(changes)} câu.")
+            else:
+                Toast.show_info(main_win, "Style âm lượng của các câu đã chọn không thay đổi.")
+        except Exception as e:
+            Toast.show_warning(main_win, f"Không thể phân tích âm lượng: {e}")
 
     def _on_table_selection_changed(self):
         if getattr(self, "_is_syncing_ui", False) or getattr(self, "is_rendering", False):
@@ -1345,6 +1897,8 @@ class SubtitleEditorWidget(QWidget):
                     sid = str(seg.get("id") or seg.get("stt") or (idx + 1))
                     seg["id"] = sid
                     selected_ids.add(sid)
+            if self._selection_anchor_index < 0:
+                self._selection_anchor_index = selected[0]
             self.current_index = selected[0]
             self._load_current_editor()
             if hasattr(self.current_editor, "lbl_title"):
@@ -1359,27 +1913,74 @@ class SubtitleEditorWidget(QWidget):
         if not (0 <= abs_idx < len(self.all_segments)):
             return
         modifiers = QApplication.keyboardModifiers()
-        is_multi = bool(modifiers & (Qt.ControlModifier | Qt.ShiftModifier))
+        selected = self._get_selected_source_indices()
+        has_shift = bool(modifiers & Qt.ShiftModifier)
+        has_ctrl = bool(modifiers & Qt.ControlModifier)
+        ctrl = getattr(self, "selection_controller", None)
+        ctrl_indices = (
+            [int(i) for i in (getattr(ctrl, "selected_indices", None) or ()) if 0 <= int(i) < len(self.all_segments)]
+            if ctrl is not None
+            else []
+        )
+
+        # Preserve cross-page Shift+Click / Ctrl+Click selection ranges when pagination is active
+        if has_shift and 0 <= self._selection_anchor_index < len(self.all_segments):
+            visible = self._visible_source_indices or list(range(len(self.all_segments)))
+            if self._selection_anchor_index in visible and abs_idx in visible:
+                p_a = visible.index(self._selection_anchor_index)
+                p_b = visible.index(abs_idx)
+                lo, hi = (p_a, p_b) if p_a <= p_b else (p_b, p_a)
+                ranged = visible[lo : hi + 1]
+                base = set(ctrl_indices) if has_ctrl else set()
+                selected = sorted(base.union(ranged))
+            elif ctrl_indices:
+                selected = sorted(set(ctrl_indices).union(selected).union({abs_idx}))
+        elif has_ctrl and ctrl_indices:
+            merged = set(ctrl_indices)
+            if abs_idx in merged and len(merged) > 1 and abs_idx not in selected:
+                merged.remove(abs_idx)
+            else:
+                merged.add(abs_idx)
+            selected = sorted(merged)
+
+        is_multi = has_ctrl or has_shift or len(selected) > 1
         if is_multi:
-            selected = self._get_selected_source_indices()
-            if abs_idx not in selected:
+            if abs_idx not in selected and not has_ctrl:
                 selected.append(abs_idx)
                 selected = sorted(list(set(selected)))
+            if not has_shift:
+                self._selection_anchor_index = abs_idx
             self.current_index = abs_idx
             self._load_current_editor()
             if hasattr(self.current_editor, "lbl_title"):
                 self.current_editor.lbl_title.setText(f"#{abs_idx + 1} ({len(selected)} câu)")
             if hasattr(self.current_editor, "btn_scan"):
                 self.current_editor.btn_scan.setText(f"Quét lại ({len(selected)})")
+            if ctrl is not None and len(selected) > len(self._get_selected_source_indices()):
+                from PySide6.QtCore import QItemSelectionModel
+
+                self.table.blockSignals(True)
+                self.table.clearSelection()
+                for idx in selected:
+                    vis_r = self._get_row_by_source_index(idx)
+                    if vis_r >= 0:
+                        self.table.selectionModel().select(
+                            self.table.model().index(vis_r, 0),
+                            QItemSelectionModel.Select | QItemSelectionModel.Rows,
+                        )
+                self.table.blockSignals(False)
             selected_ids = {str(self.all_segments[i].get("id") or self.all_segments[i].get("stt") or (i + 1)) for i in selected if 0 <= i < len(self.all_segments)}
             if self.selection_controller and hasattr(self.selection_controller, "select_multiple"):
                 self.selection_controller.select_multiple(selected, selected_ids, SelectionSource.EDITOR)
             return
+        self._selection_anchor_index = abs_idx
         if hasattr(self.current_editor, "btn_scan"):
             self.current_editor.btn_scan.setText("Quét lại")
         self.select_segment(abs_idx)
 
     def _on_table_current_cell_changed(self, currentRow, _currentColumn, _previousRow, _previousColumn):
+        if getattr(self, "_is_syncing_ui", False) or len(self._get_selected_source_indices()) > 1:
+            return
         if not self.is_rendering and currentRow >= 0:
             abs_idx = self._source_index_for_row(currentRow)
             if 0 <= abs_idx < len(self.all_segments) and abs_idx != self.current_index:
@@ -1494,6 +2095,9 @@ class SubtitleEditorWidget(QWidget):
             original_text=seg.get("original_text", ""),
             preserve_cursor=preserve_cursor,
         )
+        main_win = self.window()
+        if hasattr(main_win, "inspector_panel") and hasattr(main_win.inspector_panel, "set_current_preset"):
+            main_win.inspector_panel.set_current_preset(seg.get("style_preset", "normal"))
         table_has_focus = False
         if hasattr(self, "table") and self.table:
             table_has_focus = self.table.hasFocus() or (
@@ -1523,6 +2127,10 @@ class SubtitleEditorWidget(QWidget):
         row = self._get_row_by_source_index(index)
         if row >= 0:
             self.table.selectRow(row)
+            if effective_source == SelectionSource.PLAYBACK:
+                item0 = self.table.item(row, 0)
+                if item0 is not None:
+                    self.table.scrollToItem(item0)
         else:
             self.table.clearSelection()
             self.table.setCurrentCell(-1, -1)
@@ -1565,6 +2173,9 @@ class SubtitleEditorWidget(QWidget):
         row_in_table = visible_pos % self.group_size if self.group_size > 0 else visible_pos
         self._is_syncing_ui = True
         self.table.selectRow(row_in_table)
+        item0 = self.table.item(row_in_table, 0)
+        if item0 is not None:
+            self.table.scrollToItem(item0)
         self._load_current_editor()
         self.update_empty_state()
         self._is_syncing_ui = False
@@ -1586,6 +2197,9 @@ class SubtitleEditorWidget(QWidget):
                 original_text=seg.get("original_text", ""),
                 preserve_cursor=preserve_cursor,
             )
+            main_win = self.window()
+            if hasattr(main_win, "inspector_panel") and hasattr(main_win.inspector_panel, "set_current_preset"):
+                main_win.inspector_panel.set_current_preset(seg.get("style_preset", "normal"))
             seg_sid = str(seg.get("id") or seg.get("stt") or (self.current_index + 1))
             if getattr(self, "_recovery_segment_id", None) not in (None, seg_sid):
                 self.hide_scan_recovery_banner()
@@ -1609,8 +2223,7 @@ class SubtitleEditorWidget(QWidget):
         seg = self.all_segments[self.current_index]
         seg_id = str(seg.get("id") or seg.get("stt") or (self.current_index + 1))
         seg["id"] = seg_id
-        start_ms = seg.get("start_ms") if seg.get("start_ms") is not None else time_str_to_ms(seg.get("start", "00:00:00,000"))
-        end_ms = seg.get("end_ms") if seg.get("end_ms") is not None else time_str_to_ms(seg.get("end", "00:00:00,000"))
+        start_ms, end_ms = self._segment_start_end_ms(seg)
         self.segment_scan_requested.emit(seg_id, int(start_ms), int(end_ms))
 
     def show_scan_recovery_banner(self, segment_id: str, message: str):
@@ -1632,8 +2245,7 @@ class SubtitleEditorWidget(QWidget):
         seg = self.all_segments[self.current_index]
         seg_id = str(seg.get("id") or seg.get("stt") or (self.current_index + 1))
         seg["id"] = seg_id
-        start_ms = seg.get("start_ms") if seg.get("start_ms") is not None else time_str_to_ms(seg.get("start", "00:00:00,000"))
-        end_ms = seg.get("end_ms") if seg.get("end_ms") is not None else time_str_to_ms(seg.get("end", "00:00:00,000"))
+        start_ms, end_ms = self._segment_start_end_ms(seg)
         self.current_editor.chk_boost_audio.setChecked(True)
         self.hide_scan_recovery_banner()
         self.force_asr_scan_requested.emit(seg_id, int(start_ms), int(end_ms))
@@ -1925,9 +2537,7 @@ class SubtitleEditorWidget(QWidget):
             return
 
         def _get_range(seg):
-            s_val = seg.get("start_ms") if "start_ms" in seg else self.time_str_to_ms(seg["start"])
-            e_val = seg.get("end_ms") if "end_ms" in seg else self.time_str_to_ms(seg["end"])
-            return int(s_val), int(e_val)
+            return self._segment_start_end_ms(seg)
 
         target_idx = -1
         if 0 <= self.current_index < len(self.all_segments):
@@ -2055,13 +2665,7 @@ class SubtitleEditorWidget(QWidget):
         start_ms = max(0, int(playhead_ms))
 
         def _seg_bounds(seg):
-            s = seg.get("start_ms")
-            if s is None:
-                s = self.time_str_to_ms(seg.get("start", 0))
-            e = seg.get("end_ms")
-            if e is None:
-                e = self.time_str_to_ms(seg.get("end", 0))
-            return int(s), int(e)
+            return self._segment_start_end_ms(seg)
 
         if end_ms is None:
             # Check if start_ms falls inside an existing segment (s_ms <= start_ms < e_ms)
@@ -2123,6 +2727,36 @@ class SubtitleEditorWidget(QWidget):
             controller = getattr(window, "timeline_controller", None)
             manager = getattr(controller, "undo_manager", None)
         return manager
+
+    def _on_send_to_review_clicked(self):
+        """Emit a snapshot of selected segment IDs to Subtitle Review without altering Workspace selection."""
+        from core.review.preview_range_planner import segment_stable_id
+
+        segs = self.all_segments or ()
+        indices: list[int] = []
+        ctrl = getattr(self, "selection_controller", None)
+        if ctrl is not None:
+            ctrl_indices = [
+                int(i)
+                for i in (getattr(ctrl, "selected_indices", None) or ())
+                if 0 <= int(i) < len(segs)
+            ]
+            if ctrl_indices:
+                indices = ctrl_indices
+            else:
+                selected_set = getattr(ctrl, "selected_ids", set()) or set()
+                if selected_set:
+                    indices = [
+                        i
+                        for i, seg in enumerate(segs)
+                        if segment_stable_id(seg, i) in selected_set or seg.get("id") in selected_set
+                    ]
+        if not indices and hasattr(self, "_get_selected_source_indices"):
+            indices = self._get_selected_source_indices()
+        if not indices and 0 <= self.current_index < len(segs):
+            indices = [self.current_index]
+        ids = self.resolve_review_ids_for_indices(indices)
+        self.send_to_review_requested.emit(ids)
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.KeyPress and self.current_index >= 0:
@@ -2238,10 +2872,88 @@ class SubtitleEditorWidget(QWidget):
             row["end"] = ms_to_time_str(row["end_ms"])
         self._load_segments(rows, srt_path)
 
+    def upsert_streamed_segment(
+        self,
+        start_ms: int,
+        end_ms: int,
+        text: str = "",
+        *,
+        is_timing: bool = False,
+    ) -> int:
+        """Live-insert or update one newly generated segment in the editor table immediately."""
+        start_ms = max(0, int(start_ms))
+        end_ms = max(start_ms + 1, int(end_ms))
+        display_text = (
+            "[ Chưa có nội dung ]"
+            if is_timing or not str(text or "").strip()
+            else str(text).strip()
+        )
+        start_str = ms_to_time_str(start_ms)
+        end_str = ms_to_time_str(end_ms)
+
+        target_idx = None
+        if not is_timing:
+            mid_ms = (start_ms + end_ms) // 2
+            for idx, row in enumerate(self.all_segments):
+                r_start, r_end = self._segment_start_end_ms(row)
+                r_text = str(row.get("text", "") or "").strip()
+                is_empty_slot = r_text in {"", "[ Chưa có nội dung ]"}
+                if is_empty_slot and (
+                    (abs(int(r_start) - start_ms) <= 350 and abs(int(r_end) - end_ms) <= 350)
+                    or (int(r_start) <= mid_ms <= int(r_end))
+                ):
+                    row["text"] = display_text
+                    row["original_text"] = display_text
+                    row["status"] = "generated"
+                    target_idx = idx
+                    break
+
+        if target_idx is None:
+            for idx, row in enumerate(self.all_segments):
+                r_start, r_end = self._segment_start_end_ms(row)
+                if abs(int(r_start) - start_ms) <= 120 and abs(int(r_end) - end_ms) <= 120:
+                    if not is_timing:
+                        row["text"] = display_text
+                        row["original_text"] = display_text
+                    target_idx = idx
+                    break
+
+        if target_idx is None:
+            new_row = {
+                "id": str(uuid.uuid4()),
+                "stt": str(len(self.all_segments) + 1),
+                "start": start_str,
+                "end": end_str,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "text": display_text,
+                "original_text": "" if is_timing else display_text,
+                "status": "draft" if is_timing else "generated",
+            }
+            self.all_segments.append(new_row)
+            self.all_segments.sort(key=self._segment_start_end_ms)
+            target_idx = self.all_segments.index(new_row)
+            for idx, row in enumerate(self.all_segments, 1):
+                row["stt"] = str(idx)
+
+        if getattr(self, "group_size", 0) > 0:
+            self.current_page = target_idx // self.group_size
+        else:
+            self.current_page = 0
+        self.render_page()
+        self.update_draft_progress()
+        local_row = self._get_row_by_source_index(target_idx)
+        if 0 <= local_row < self.table.rowCount():
+            item = self.table.item(local_row, 0)
+            if item is not None:
+                self.table.scrollToItem(item)
+        return target_idx
+
     def _load_segments(self, segments, srt_path):
-        self.all_segments = segments
+        self.all_segments = self._normalize_segments(segments)
         self.srt_path = srt_path
         self.current_page = 0
+        self.reset_quality_filter()
         
         if self.undo_manager:
             self.undo_manager.clear()
@@ -2369,38 +3081,34 @@ class SubtitleEditorWidget(QWidget):
     def auto_resolve_overlaps(self):
         if not self.all_segments or self.undo_manager is None:
             return False
-            
+
         changes = []
         MIN_DURATION_MS = 100
-        
+        prev_end_ms = self._segment_start_end_ms(self.all_segments[0])[1]
+
         for i in range(len(self.all_segments) - 1):
-            s1 = self.all_segments[i]
             s2 = self.all_segments[i + 1]
-            
-            end_ms = self.time_str_to_ms(s1["end"])
-            next_start_ms = self.time_str_to_ms(s2["start"])
-            next_end_ms = self.time_str_to_ms(s2["end"])
-            
-            if end_ms > next_start_ms:
-                new_next_start_ms = end_ms
-                new_duration = next_end_ms - new_next_start_ms
-                
-                if new_duration >= MIN_DURATION_MS:
-                    changes.append({
-                        "index": i + 1,
-                        "old_start": s2["start"],
-                        "old_end": s2["end"],
-                        "new_start": self.ms_to_time_str(new_next_start_ms),
-                        "new_end": s2["end"],
-                    })
-                    s2["start"] = self.ms_to_time_str(new_next_start_ms)
-                    
+            next_start_ms, next_end_ms = self._segment_start_end_ms(s2)
+
+            if prev_end_ms > next_start_ms and (next_end_ms - prev_end_ms) >= MIN_DURATION_MS:
+                new_start_str = self.ms_to_time_str(prev_end_ms)
+                changes.append({
+                    "index": i + 1,
+                    "old_start": s2["start"],
+                    "old_end": s2["end"],
+                    "new_start": new_start_str,
+                    "new_end": s2["end"],
+                })
+                prev_end_ms = next_end_ms
+            else:
+                prev_end_ms = next_end_ms
+
         if changes:
             from ui.toast import Toast
             self.undo_manager.push(EditTimingCommand(changes, data_provider=self.all_segments))
             Toast.show_info(self.window(), f"⚡ Đã tự động sửa {len(changes)} chồng lấn.\n(Nhấn Ctrl+Z để Hoàn tác)")
             return True
-            
+
         return False
 
     def check_overlaps(self):
@@ -2409,8 +3117,8 @@ class SubtitleEditorWidget(QWidget):
         for i in range(len(self.all_segments) - 1):
             s1 = self.all_segments[i]
             s2 = self.all_segments[i + 1]
-            end_ms = self.time_str_to_ms(s1["end"])
-            next_start_ms = self.time_str_to_ms(s2["start"])
+            end_ms = self._segment_start_end_ms(s1)[1]
+            next_start_ms = self._segment_start_end_ms(s2)[0]
             if end_ms > next_start_ms:
                 overlaps += 1
                 self.overlap_pairs.append(i)
@@ -2418,9 +3126,11 @@ class SubtitleEditorWidget(QWidget):
         if overlaps > 0:
             self.fix_overlap_btn.setText(f"Chồng lấn ({overlaps})")
             self.fix_overlap_btn.setEnabled(True)
+            self.fix_overlap_btn.setVisible(True)
         else:
             self.fix_overlap_btn.setText("Chồng lấn ▾")
             self.fix_overlap_btn.setEnabled(False)
+            self.fix_overlap_btn.setVisible(False)
 
     def fix_overlaps(self, mode="keep_prev", all_overlaps=False):
         if not self.overlap_pairs or self.undo_manager is None:

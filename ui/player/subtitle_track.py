@@ -1,4 +1,5 @@
 from enum import Enum
+from typing import Optional
 from PySide6.QtWidgets import QWidget
 from PySide6.QtGui import QPainter, QColor, QPen, QFont, QBrush
 from PySide6.QtCore import Qt, QRect, Signal, QTimer
@@ -64,6 +65,20 @@ class SubtitleTrack(QWidget):
         self._overlap_timer.setInterval(500)
         self._overlap_timer.timeout.connect(self._toggle_overlap_blink)
         self._overlap_blink_on = True
+        self._review_approved_ids: set[str] = set()
+        self._playing_segment_id: Optional[str] = None
+
+    def set_review_approved_ids(self, approved_ids) -> None:
+        new_set = {str(sid) for sid in (approved_ids or ()) if str(sid)}
+        if new_set != self._review_approved_ids:
+            self._review_approved_ids = new_set
+            self.update()
+
+    def set_playing_segment_id(self, seg_id: Optional[str]) -> None:
+        norm = str(seg_id) if seg_id else None
+        if norm != self._playing_segment_id:
+            self._playing_segment_id = norm
+            self.update()
 
     # ==========================================
     # CÁC HÀM CUNG CẤP DỮ LIỆU ĐÃ ĐƯỢC KHÔI PHỤC
@@ -456,7 +471,7 @@ class SubtitleTrack(QWidget):
             x1 = self._ms_to_x(gap.start_ms)
             x2 = self._ms_to_x(gap.end_ms)
             marker = QRect(x1, 0, max(8, x2 - x1), 4)
-            painter.fillRect(marker, QColor("#4F46E5" if gap == self.selected_gap else Theme.WARNING))
+            painter.fillRect(marker, QColor(Theme.CYAN if gap == self.selected_gap else Theme.WARNING))
 
         if not self.segments: return
 
@@ -518,20 +533,30 @@ class SubtitleTrack(QWidget):
 
             is_selected = seg.segment_id in self.selected_ids
             is_hovered = seg.segment_id == self.hovered_id
+            is_approved = str(seg.segment_id) in self._review_approved_ids
+            is_playing = bool(self._playing_segment_id and str(seg.segment_id) == self._playing_segment_id)
 
             raw_data = seg.get_raw_dict() if hasattr(seg, "get_raw_dict") else (seg if isinstance(seg, dict) else {})
 
-            if is_selected:
-                bg_color = QColor("#1E293B")
-                border_color = QColor("#4F46E5")
-                pen_w = 1
+            if is_playing:
+                bg_color = QColor("#17364A")
+                border_color = QColor("#38BDF8")
+                pen_w = 2.0
+            elif is_selected:
+                bg_color = QColor("#182834")
+                border_color = QColor(Theme.CYAN)
+                pen_w = 1.5
             elif is_hovered:
-                bg_color = QColor(Theme.SURFACE_SOFT)
-                border_color = QColor(Theme.TEXT_SECONDARY)
+                bg_color = QColor("#152f22") if is_approved else QColor(Theme.SURFACE_SOFT)
+                border_color = QColor("#4ADE80") if is_approved else QColor(Theme.TEXT_SECONDARY)
+                pen_w = 1
+            elif is_approved:
+                bg_color = QColor("#11261b")
+                border_color = QColor("#22C55E")
                 pen_w = 1
             else:
                 bg_color = QColor(Theme.SURFACE_ELEVATED)
-                border_color = QColor("#334155")
+                border_color = QColor(Theme.BORDER_MUTED)
                 pen_w = 1
             
             if is_dragging:
@@ -542,14 +567,21 @@ class SubtitleTrack(QWidget):
             painter.setPen(QPen(border_color, pen_w))
             painter.drawRoundedRect(seg_rect, 4, 4)
 
+            if is_playing and seg_rect.width() >= 6:
+                painter.fillRect(QRect(seg_rect.x() + 2, seg_rect.y() + 1, max(1, seg_rect.width() - 4), 2), QColor("#38BDF8"))
+            elif is_approved and seg_rect.width() >= 6:
+                painter.fillRect(QRect(seg_rect.x() + 2, seg_rect.y() + 1, max(1, seg_rect.width() - 4), 2), QColor("#4ADE80"))
+
             # STT Badge (#1, #2, ...) & text
             cur_x = seg_rect.x() + 5
             stt_str = str(raw_data.get("stt") or raw_data.get("index") or (seg_idx + 1))
-            badge_text = f"#{stt_str}"
+            if is_playing:
+                badge_text = f"▶ ✓ #{stt_str}" if is_approved else f"▶ #{stt_str}"
+            else:
+                badge_text = f"✓ #{stt_str}" if is_approved else f"#{stt_str}"
 
             if seg_rect.width() >= 36:
-                badge_font = QFont("Segoe UI", 8)
-                badge_font.setBold(True)
+                badge_font = Theme.mono_font(8, bold=True)
                 painter.setFont(badge_font)
                 fm_b = painter.fontMetrics()
                 badge_w = fm_b.horizontalAdvance(badge_text) + 8
@@ -558,14 +590,28 @@ class SubtitleTrack(QWidget):
 
                 if seg_rect.width() >= badge_w + 16:
                     badge_rect = QRect(cur_x, badge_y, badge_w, badge_h)
-                    badge_bg = QColor(0, 0, 0, 90) if is_selected else QColor(255, 255, 255, 18)
-                    badge_border = QColor(255, 255, 255, 50) if is_selected else QColor(255, 255, 255, 30)
+                    if is_playing:
+                        badge_bg = QColor(14, 116, 144, 220)
+                        badge_border = QColor(56, 189, 248, 220)
+                        badge_fg = QColor("#E0F2FE")
+                    elif is_approved and not is_selected:
+                        badge_bg = QColor(17, 38, 27, 210)
+                        badge_border = QColor(74, 222, 128, 130)
+                        badge_fg = QColor("#4ADE80")
+                    elif is_selected:
+                        badge_bg = QColor(12, 13, 16, 170)
+                        badge_border = QColor(74, 222, 128, 160) if is_approved else QColor(56, 189, 248, 120)
+                        badge_fg = QColor("#4ADE80") if is_approved else QColor(Theme.CYAN)
+                    else:
+                        badge_bg = QColor(255, 255, 255, 16)
+                        badge_border = QColor(255, 255, 255, 28)
+                        badge_fg = QColor(Theme.TEXT_SECONDARY)
 
                     painter.setBrush(QBrush(badge_bg))
                     painter.setPen(QPen(badge_border, 1))
                     painter.drawRoundedRect(badge_rect, 3, 3)
 
-                    painter.setPen(QColor("#818CF8" if is_selected else Theme.TEXT_SECONDARY))
+                    painter.setPen(badge_fg)
                     painter.drawText(badge_rect, Qt.AlignCenter, badge_text)
                     cur_x += badge_w + 5
 
@@ -599,9 +645,11 @@ class SubtitleTrack(QWidget):
             if is_dragging:
                 dur = int(render_end_ms - render_start_ms)
                 tt_text = f"{render_start_ms/1000:.3f}s - {render_end_ms/1000:.3f}s ({dur}ms)"
+                painter.setFont(Theme.mono_font(8))
                 tt_fm = painter.fontMetrics()
                 tt_width = tt_fm.horizontalAdvance(tt_text) + 10
-                tt_rect = QRect(x1, max(0, seg_rect.top() - 20), tt_width, 18)
+                tt_x = max(0, min(x1, self.width() - tt_width))
+                tt_rect = QRect(tt_x, max(0, seg_rect.top() - 20), tt_width, 18)
                 
                 painter.setBrush(QColor(Theme.SURFACE_ELEVATED))
                 painter.setPen(QPen(QColor(Theme.WARNING), 1))
@@ -619,6 +667,6 @@ class SubtitleTrack(QWidget):
             mx1 = min(self._marquee_start_x, self._marquee_current_x)
             mx2 = max(self._marquee_start_x, self._marquee_current_x)
             marquee_rect = QRect(mx1, 2, max(1, mx2 - mx1), max(1, self.height() - 4))
-            painter.setBrush(QBrush(QColor(79, 70, 229, 45)))
-            painter.setPen(QPen(QColor("#818CF8"), 1, Qt.DashLine))
+            painter.setBrush(QBrush(QColor(56, 189, 248, 42)))
+            painter.setPen(QPen(QColor(Theme.CYAN), 1, Qt.DashLine))
             painter.drawRect(marquee_rect)

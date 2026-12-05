@@ -28,6 +28,9 @@ _SUSPECT_SHORT_CLIP_HALLUCINATIONS = {
     "お疲れ様でした",
     "お疲れさまでした",
     "おつかれさまでした",
+    "おやすみなさい",
+    "おやすみなさいませ",
+    "アーメン",
 }
 
 
@@ -338,6 +341,8 @@ def _format_empty_scan_error(diag_code: str, expected_lang: str | None) -> str:
             f"{base} — Kết quả AI (\"{sample}\") bị lọc do khác ngôn ngữ nguồn "
             f"({lang or expected_lang}). Hãy kiểm tra lại Ngôn ngữ nguồn."
         )
+    if diag_code == "MOAN_FILTERED":
+        return "Đoạn này chỉ chứa tiếng rên/thở và đã bị lọc (Lọc tiếng rên đang bật). Bấm 'Tăng âm + Tắt VAD' nếu muốn ép quét."
     if diag_code == "HALLUCINATION_FILTERED":
         return f"{base} — Đoạn audio chỉ chứa tạp âm/nhạc nền hoặc ảo giác AI đã bị lọc."
     return f"{base} — Đã thử tăng âm và tắt VAD nhưng không tách được lời thoại rõ ràng."
@@ -395,6 +400,7 @@ def _transcribe_segment_with_fallback(
         tier3_overrides = {
             "use_vad": False,
             "audio_boost": True,
+            "moan_filter": False,
             "no_speech_threshold": 0.85,
             "log_prob_threshold": -1.5,
             "prompt_context": "",
@@ -478,6 +484,16 @@ def _transcribe_segment_with_fallback(
         if result.error:
             return "", f"ERROR:{result.error}"
 
+        # Dừng sớm ở Tầng 1 khi đoạn chỉ chứa tiếng rên/thở đã bị lọc (không rơi xuống Tầng 2/3)
+        if (
+            not force_no_vad
+            and tier_idx == 1
+            and bool(getattr(tier_req, "moan_filter", False))
+            and bool(getattr(result, "moan_filtered", False))
+            and not (result.segments or [])
+        ):
+            return "", "MOAN_FILTERED"
+
         raw_segments = result.segments or []
         overlapping_raw_text = " ".join(
             [
@@ -514,6 +530,23 @@ def _transcribe_segment_with_fallback(
         raw_text_before_san = raw_text
         raw_text, _had_rep = SubtitleGenerationValidator.sanitize_repetition_text(raw_text)
         if not raw_text:
+            if (
+                not force_no_vad
+                and tier_idx == 1
+                and bool(getattr(tier_req, "moan_filter", False))
+                and SubtitleGenerationValidator.is_pure_moan_or_breath(raw_text_before_san)
+            ):
+                return "", "MOAN_FILTERED"
+            saw_hallucination = True
+            continue
+
+        if (
+            not force_no_vad
+            and bool(getattr(tier_req, "moan_filter", False))
+            and SubtitleGenerationValidator.is_pure_moan_or_breath(raw_text)
+        ):
+            if tier_idx == 1:
+                return "", "MOAN_FILTERED"
             saw_hallucination = True
             continue
 

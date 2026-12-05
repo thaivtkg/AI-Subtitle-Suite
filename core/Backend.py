@@ -129,13 +129,18 @@ def _resolve_placement_xy(placement_state) -> tuple[float, float]:
     return 0.5, 0.85
 
 
-def _build_multistyle_ass(segments, width, height, placement_state, global_style, custom_presets=None):
+def _build_multistyle_ass(segments, width, height, placement_state, global_style, custom_presets=None, animation_config=None):
     from core import subtitle_ass
+    from core.subtitle.style_preset_resolver import StylePresetResolver
 
     global_s = dict(global_style or {})
     font_name = str(global_s.get("font_name", "Segoe UI")).replace(",", " ")
     base_size = int(global_s.get("font_size", 20) or 20)
     outline_normal = float(global_s.get("outline_width", 2.0) or 2.0)
+
+    loud_s = StylePresetResolver.resolve_style("loud", global_s, custom_presets=custom_presets)
+    whisper_s = StylePresetResolver.resolve_style("whisper", global_s, custom_presets=custom_presets)
+    custom_s = StylePresetResolver.resolve_style("custom", global_s, custom_presets=custom_presets)
 
     def hex_to_ass_color(hex_str: str) -> str:
         hex_clean = str(hex_str).lstrip("#")
@@ -147,6 +152,18 @@ def _build_multistyle_ass(segments, width, height, placement_state, global_style
     color_normal = hex_to_ass_color(global_s.get("font_color", "#FFFFFF"))
     color_outline = hex_to_ass_color(global_s.get("outline_color", "#000000"))
 
+    def _style_line(name: str, resolved: dict) -> str:
+        c_primary = hex_to_ass_color(resolved.get("font_color", "#FFFFFF"))
+        c_outline = hex_to_ass_color(resolved.get("outline_color", "#000000"))
+        size = int(resolved.get("font_size", base_size))
+        bold = -1 if resolved.get("bold", False) else 0
+        italic = -1 if resolved.get("italic", False) else 0
+        outline = float(resolved.get("outline_width", outline_normal))
+        return (
+            f"Style: {name},{font_name},{size},{c_primary},{c_primary},{c_outline},&H00000000,"
+            f"{bold},{italic},0,0,100,100,0,0,1,{outline},0,5,10,10,10,1"
+        )
+
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {width}
@@ -156,32 +173,58 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Style_Normal,{font_name},{base_size},{color_normal},{color_normal},{color_outline},&H00000000,0,0,0,0,100,100,0,0,1,{outline_normal},0,5,10,10,10,1
+{_style_line("Style_Loud", loud_s)}
+{_style_line("Style_Whisper", whisper_s)}
+{_style_line("Style_Custom", custom_s)}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     dialogues = []
     x, y = _resolve_placement_xy(placement_state)
+    style_map = {
+        "loud": "Style_Loud",
+        "whisper": "Style_Whisper",
+        "custom": "Style_Custom",
+    }
+
+    preset_metrics = {
+        "normal": (base_size, color_normal),
+        "loud": (int(loud_s.get("font_size", base_size)), hex_to_ass_color(loud_s.get("font_color", "#FFFFFF"))),
+        "whisper": (int(whisper_s.get("font_size", base_size)), hex_to_ass_color(whisper_s.get("font_color", "#FFFFFF"))),
+        "custom": (int(custom_s.get("font_size", base_size)), hex_to_ass_color(custom_s.get("font_color", "#FFFFFF"))),
+    }
 
     for seg in segments:
+        preset = str(seg.get("style_preset") or "normal").lower().strip()
+        style_name = style_map.get(preset, "Style_Normal")
+        seg_font_size, seg_ass_color = preset_metrics.get(preset, preset_metrics["normal"])
         start_val = seg.get("start_ms") if seg.get("start_ms") is not None else seg.get("start", 0)
         end_val = seg.get("end_ms") if seg.get("end_ms") is not None else seg.get("end", 0)
+        start_ms = _parse_ass_time_to_ms(start_val)
+        end_ms = _parse_ass_time_to_ms(end_val)
 
-        text = subtitle_ass.build_ass_dialogue(
+        events = subtitle_ass.build_animated_ass_events(
             seg.get("text", ""),
+            start_ms,
+            end_ms,
             width,
             height,
             x,
             y,
+            font_size=seg_font_size,
+            primary_ass_color=seg_ass_color,
+            animation_config=animation_config,
         )
-        dialogues.append(
-            f"Dialogue: 0,{_format_ass_timestamp(start_val)},{_format_ass_timestamp(end_val)},Style_Normal,,0,0,0,,{text}"
-        )
+        for ev_start, ev_end, ev_text in events:
+            dialogues.append(
+                f"Dialogue: 0,{_format_ass_timestamp(ev_start)},{_format_ass_timestamp(ev_end)},{style_name},,0,0,0,,{ev_text}"
+            )
 
     return header + "\n".join(dialogues) + "\n"
 
 
-def _build_positioned_ass(srt_path, width, height, placement_state, font_size, font_name):
+def _build_positioned_ass(srt_path, width, height, placement_state, font_size, font_name, animation_config=None):
     font_name = str(font_name).replace(',', ' ')
     from core import subtitle_ass
     from core.subtitle.subtitle_parser import parse_srt_content
@@ -213,16 +256,22 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     px, py = _resolve_placement_xy(placement_state)
     dialogues = []
     for segment in segments:
-        text = subtitle_ass.build_ass_dialogue(
+        events = subtitle_ass.build_animated_ass_events(
             segment.get("text", ""),
+            int(segment["start"]),
+            int(segment["end"]),
             width,
             height,
             px,
             py,
+            font_size=int(font_size or 24),
+            primary_ass_color="&H00FFFFFF",
+            animation_config=animation_config,
         )
-        dialogues.append(
-            f"Dialogue: 0,{ass_time(segment['start'])},{ass_time(segment['end'])},Default,,0,0,0,,{text}"
-        )
+        for ev_start, ev_end, ev_text in events:
+            dialogues.append(
+                f"Dialogue: 0,{ass_time(ev_start)},{ass_time(ev_end)},Default,,0,0,0,,{ev_text}"
+            )
     return header + "\n".join(dialogues) + "\n"
 
 
@@ -345,7 +394,7 @@ def _run_ffmpeg_with_fallback(
     return ret, outcome
 
 
-def burn_hardsub(video_path, srt_path, output_path, font_size=42, font_color="white", font_name="Arial", progress_callback=None, log_callback=None, process_callback=None, placement_state=None, video_resolution=None, segments=None, outline_width=2.0, custom_presets=None, cancel_check=None):
+def burn_hardsub(video_path, srt_path, output_path, font_size=42, font_color="white", font_name="Arial", progress_callback=None, log_callback=None, process_callback=None, placement_state=None, video_resolution=None, segments=None, outline_width=2.0, custom_presets=None, cancel_check=None, animation_config=None):
     base_name, _ = os.path.splitext(output_path)
     final_output_path = f"{base_name}.mp4"
 
@@ -367,6 +416,9 @@ def burn_hardsub(video_path, srt_path, output_path, font_size=42, font_color="wh
     is_custom = getattr(placement_state, "mode", "bottom") == "custom"
 
 
+    from core import subtitle_ass
+    has_active_anim = subtitle_ass.is_animation_active(animation_config)
+
     if segments:
         width, height = video_resolution or _probe_video_resolution(video_path)
         global_style = {
@@ -376,17 +428,18 @@ def burn_hardsub(video_path, srt_path, output_path, font_size=42, font_color="wh
             "outline_width": outline_width,
         }
         ass_content = _build_multistyle_ass(
-            segments, width, height, placement_state, global_style, custom_presets=custom_presets
+            segments, width, height, placement_state, global_style,
+            custom_presets=custom_presets,
+            animation_config=animation_config,
         )
-        from core import subtitle_ass
         temp_ass = subtitle_ass.temporary_ass_file(ass_content)
         subtitle_path = temp_ass.path
-    elif is_custom:
+    elif is_custom or has_active_anim:
         width, height = video_resolution or _probe_video_resolution(video_path)
         ass_content = _build_positioned_ass(
-            srt_path, width, height, placement_state, font_size, font_name
+            srt_path, width, height, placement_state, font_size, font_name,
+            animation_config=animation_config,
         )
-        from core import subtitle_ass
         temp_ass = subtitle_ass.temporary_ass_file(ass_content)
         subtitle_path = temp_ass.path
 

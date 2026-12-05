@@ -296,6 +296,13 @@ class SubEditorPage(BasePage):
     LOC_BTN_PREV = "btn_prev_segment"
     LOC_BTN_NEXT = "btn_next_segment"
     LOC_BTN_ADD_TIMING = "btn_add_manual_timing"
+    LOC_CHIP_FILTER_ALL = "chip_filter_all"
+    LOC_CHIP_FILTER_EMPTY = "chip_filter_empty"
+    LOC_CHIP_FILTER_OVERLAP = "chip_filter_overlap"
+    LOC_CHIP_FILTER_DURATION = "chip_filter_duration"
+    LOC_CHIP_FILTER_UNTRANSLATED = "chip_filter_untranslated"
+    LOC_TIME_RANGE_START = "subtitleTimeRangeStart"
+    LOC_TIME_RANGE_END = "subtitleTimeRangeEnd"
 
     def __init__(self, driver: QtDriver, sub_editor_widget=None):
         super().__init__(driver)
@@ -347,6 +354,63 @@ class SubEditorPage(BasePage):
             return self.driver.find_widget(self.LOC_BTN_ADD_TIMING, widget_type=QPushButton)
         except LookupError:
             return None
+
+    @property
+    def chip_filter_all(self) -> QPushButton:
+        return self.driver.find_widget(self.LOC_CHIP_FILTER_ALL, widget_type=QPushButton)
+
+    @property
+    def chip_filter_empty(self) -> QPushButton:
+        return self.driver.find_widget(self.LOC_CHIP_FILTER_EMPTY, widget_type=QPushButton)
+
+    @property
+    def chip_filter_overlap(self) -> QPushButton:
+        return self.driver.find_widget(self.LOC_CHIP_FILTER_OVERLAP, widget_type=QPushButton)
+
+    @property
+    def chip_filter_duration(self) -> QPushButton:
+        return self.driver.find_widget(self.LOC_CHIP_FILTER_DURATION, widget_type=QPushButton)
+
+    @property
+    def chip_filter_untranslated(self) -> QPushButton:
+        return self.driver.find_widget(self.LOC_CHIP_FILTER_UNTRANSLATED, widget_type=QPushButton)
+
+    @property
+    def time_range_start(self) -> QLineEdit:
+        return self.driver.find_widget(self.LOC_TIME_RANGE_START, widget_type=QLineEdit)
+
+    @property
+    def time_range_end(self) -> QLineEdit:
+        return self.driver.find_widget(self.LOC_TIME_RANGE_END, widget_type=QLineEdit)
+
+    def click_filter_chip(self, mode: str) -> SubEditorPage:
+        chip_map = {
+            "all": self.chip_filter_all,
+            "empty": self.chip_filter_empty,
+            "overlap": self.chip_filter_overlap,
+            "duration": self.chip_filter_duration,
+            "untranslated": self.chip_filter_untranslated,
+        }
+        assert mode in chip_map, f"Unknown filter chip mode: {mode}"
+        self.driver.click(chip_map[mode])
+        self.wait_ms(30)
+        return self
+
+    def set_time_range_minutes(self, start_min: str, end_min: str) -> SubEditorPage:
+        self.time_range_start.setText(str(start_min))
+        self.time_range_end.setText(str(end_min))
+        self.wait_ms(30)
+        return self
+
+    def get_visible_stts(self) -> List[str]:
+        tbl = self.table
+        stts = []
+        for row in range(tbl.rowCount()):
+            item = tbl.item(row, 0)
+            if item is not None:
+                raw = item.text().replace("❌", "").replace("⚠", "").strip()
+                stts.append(raw)
+        return stts
 
     # -------------------------------------------------------------------------
     # User Actions
@@ -451,6 +515,10 @@ class TimelineWidgetPage(BasePage):
     LOC_TIMELINE_WAVEFORM = "timeline_waveform"
     LOC_TIMELINE_TRACK = "timeline_track"
     LOC_TIMELINE_GAP_ROW = "timeline_gap_row"
+    LOC_START_RANGE_EDIT = "timeline_start_range_edit"
+    LOC_END_RANGE_EDIT = "timeline_end_range_edit"
+    LOC_BTN_PIN_START = "btn_pin_start_playhead"
+    LOC_BTN_PIN_END = "btn_pin_end_playhead"
     LOC_BTN_CREATE_MANUAL_GAP = "btn_create_manual_gap"
     LOC_BTN_ADD_MANUAL_TIMING = "btn_add_manual_timing"
     LOC_BTN_TIMELINE_BATCH_DELETE = "btn_timeline_batch_delete"
@@ -488,6 +556,42 @@ class TimelineWidgetPage(BasePage):
     @property
     def btn_create_manual_gap(self) -> QPushButton:
         return self.container.create_manual_gap_button
+
+    @property
+    def btn_pin_start(self) -> QPushButton:
+        return self.driver.find_widget(self.LOC_BTN_PIN_START, widget_type=QPushButton)
+
+    @property
+    def btn_pin_end(self) -> QPushButton:
+        return self.driver.find_widget(self.LOC_BTN_PIN_END, widget_type=QPushButton)
+
+    @property
+    def start_range_edit(self) -> QLineEdit:
+        return self.driver.find_widget(self.LOC_START_RANGE_EDIT, widget_type=QLineEdit)
+
+    @property
+    def end_range_edit(self) -> QLineEdit:
+        return self.driver.find_widget(self.LOC_END_RANGE_EDIT, widget_type=QLineEdit)
+
+    def click_pin_start(self) -> TimelineWidgetPage:
+        """Clicks '📌 In' next to Start on the Timeline gap row."""
+        assert self.btn_pin_start.isEnabled() is True, "btn_pin_start must be enabled"
+        self.driver.click(self.btn_pin_start)
+        self.wait_ms(30)
+        return self
+
+    def click_pin_end(self) -> TimelineWidgetPage:
+        """Clicks '📌 Out' next to End on the Timeline gap row (auto-pauses playback first)."""
+        assert self.btn_pin_end.isEnabled() is True, "btn_pin_end must be enabled"
+        self.driver.click(self.btn_pin_end)
+        self.wait_ms(30)
+        return self
+
+    def press_enter_on_end_range(self) -> TimelineWidgetPage:
+        """Submits the manual Start/End range by pressing Enter on end_range_edit."""
+        self.end_range_edit.returnPressed.emit()
+        self.wait_ms(50)
+        return self
 
     @property
     def btn_add_manual_timing(self) -> Optional[QPushButton]:

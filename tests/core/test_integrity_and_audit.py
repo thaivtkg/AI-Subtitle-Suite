@@ -1855,6 +1855,7 @@ def test_model_manager_exact_match_does_not_delete_large_v3_turbo(tmp_path, monk
     snap = turbo_dir / 'snapshots' / 'abc'
     snap.mkdir(parents=True)
     (snap / 'config.json').write_text('{}', encoding='utf-8')
+    (snap / 'model.bin').write_bytes(b'ct2')
     monkeypatch.setattr(RuntimePaths, 'get_models_dir', staticmethod(lambda: tmp_path))
     assert ModelManager.is_installed('large-v3-turbo') is True
     assert ModelManager.is_installed('large-v3') is False
@@ -2795,7 +2796,7 @@ class SettingsTextClippingContracts(unittest.TestCase):
         host, page, _section = self._settings_at_size(self.VIEWPORTS[0])
         self.addCleanup(host.close)
         checkboxes = [checkbox for section in page.sections for checkbox in section.findChildren(QCheckBox)]
-        self.assertEqual(len(checkboxes), 9)
+        self.assertEqual(len(checkboxes), 10)
         for checkbox in checkboxes:
             with self.subTest(title=checkbox.accessibleName()):
                 self.assertEqual(checkbox.text(), '')
@@ -3828,6 +3829,18 @@ class TestTranslationDetector(unittest.TestCase):
         self.assertEqual((translated, total), (4, 8))
         mid_gap = [{'stt': '1', 'text': 'Đã dịch 1'}, {'stt': '2', 'text': 'Đã dịch 2'}, {'stt': '3', 'text': 'Đã dịch 3'}, {'stt': '4', 'text': '[ Chưa có nội dung ]'}, {'stt': '5', 'text': 'Đã dịch 5'}, {'stt': '6', 'text': 'Đã dịch 6'}]
         self.assertEqual(find_latest_untranslated_start_index(mid_gap), 4)
+
+    def test_tc_trans_11_diacritic_free_vietnamese_ngang_phrases_without_english_false_positives(self):
+        for vn_phrase in ('Xem ra…', 'Sao ta?', 'Ai kia?', 'Nghe xem.', 'Mau ra!', 'Xem ra, Lilith!'):
+            self.assertTrue(is_vietnamese_translated(vn_phrase), f'Expected True for Vietnamese ngang phrase: {vn_phrase}')
+        self.assertTrue(is_vietnamese_translated({'text': 'Xem ra…', 'original_text': 'なるほど…'}))
+        for eng in ('Hello world', 'Original line 6', 'What Up', 'Lord, help my world.', 'Good morning', 'Watch out', 'Stop right there'):
+            self.assertFalse(is_vietnamese_translated(eng), f'Expected False for English phrase: {eng}')
+
+        segs = [{'stt': str(i), 'text': f'Đã dịch {i}'} for i in range(1, 777)]
+        segs[740]['text'] = 'Xem ra…'
+        self.assertEqual(count_translated_segments(segs), (776, 776))
+        self.assertIsNone(find_latest_untranslated_start_index(segs))
 
 
 # ============================================================================

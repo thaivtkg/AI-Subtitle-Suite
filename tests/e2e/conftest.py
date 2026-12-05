@@ -232,7 +232,6 @@ class E2EStepRunner:
             3: "Draft Center",
             4: "Export Center",
             5: "Settings Center",
-            6: "Help Center",
         }
         stack_idx = -1
         if win:

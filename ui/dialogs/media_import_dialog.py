@@ -115,25 +115,11 @@ class MediaImportDialog(QDialog):
         layout.addWidget(self.project_group)
         self.status_label = QLabel("Ready")
         layout.addWidget(self.status_label)
-        self.progress_bar = QProgressBar()
+        from ui.widgets.smooth_progress_bar import SmoothProgressBar
+        self.progress_bar = SmoothProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setFixedHeight(18)
         self.progress_bar.setAlignment(Qt.AlignCenter)
-        self.progress_bar.setStyleSheet("""
-            QProgressBar {
-                min-height: 18px;
-                max-height: 18px;
-                border-radius: 9px;
-                text-align: center;
-                font-size: 11px;
-                font-weight: 600;
-                color: #FFFFFF;
-                background-color: rgba(255, 255, 255, 0.08);
-            }
-            QProgressBar::chunk {
-                border-radius: 9px;
-            }
-        """)
         layout.addWidget(self.progress_bar)
         layout.addSpacing(6)
         buttons = QHBoxLayout()

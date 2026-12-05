@@ -63,7 +63,7 @@ def test_presets_values_and_condition_checkbox_behavior_in_dialog(qapp, tmp_path
     panel.chk_condition_on_previous_text.setChecked(False)
     assert panel.chk_condition_on_previous_text.isChecked() is False
     assert project.state.timing.condition_on_previous_text is False
-    panel.cmb_specialized_model.setCurrentIndex(panel.cmb_specialized_model.findData('kotoba-whisper-v2.0'))
+    panel.cmb_specialized_model.setCurrentIndex(panel.cmb_specialized_model.findData('kotoba-whisper-v2.1'))
     panel.cmb_vad_preset.setCurrentIndex(panel.cmb_vad_preset.findData('anime_ja_kotoba'))
     assert panel.spin_min_silence.value() == 350
     assert abs(panel.spin_vad_threshold.value() - 0.25) < 0.001
@@ -247,7 +247,7 @@ def test_kotoba_hard_guard_30_term_glossary_single_call_pass(qapp, tmp_path):
     assert calls[0]['condition_on_previous_text'] is False
     assert calls[0]['word_timestamps'] is False
     panel, project = _make_panel(tmp_path)
-    panel.cmb_specialized_model.setCurrentIndex(panel.cmb_specialized_model.findData('kotoba-whisper-v2.2'))
+    panel.cmb_specialized_model.setCurrentIndex(panel.cmb_specialized_model.findData('kotoba-whisper-v2.1'))
     panel_req = panel._build_asr_request()
     assert panel_req.prompt_context == ''
     assert panel_req.hotwords == ''
@@ -457,7 +457,7 @@ def test_v3_glossary_parity_across_full_selected_and_rescan_modes(qapp, tmp_path
         assert opts['initial_prompt'] is None
         assert opts['hotwords'] is None
     captured_opts.clear()
-    panel.cmb_specialized_model.setCurrentIndex(panel.cmb_specialized_model.findData('kotoba-whisper-v2.0'))
+    panel.cmb_specialized_model.setCurrentIndex(panel.cmb_specialized_model.findData('kotoba-whisper-v2.1'))
     k_full = panel._build_asr_request()
     k_settings = panel._timing_settings()
     k_selected = win._build_segment_scan_request('batch_scan_1', k_settings, str(tmp_path / 'video.mp4'), project)
@@ -578,7 +578,7 @@ def test_v31_story_summary_isolated_from_asr_across_all_presets_and_modes(qapp, 
             assert opts['initial_prompt'] is None
             assert opts['hotwords'] is None
     captured.clear()
-    panel.cmb_specialized_model.setCurrentIndex(panel.cmb_specialized_model.findData('kotoba-whisper-v2.0'))
+    panel.cmb_specialized_model.setCurrentIndex(panel.cmb_specialized_model.findData('kotoba-whisper-v2.1'))
     service.current_model_size = 'kotoba-whisper-v2.0'
     k_full = panel._build_asr_request()
     k_rescan = win._build_segment_scan_request('scan_k', panel._timing_settings(), str(tmp_path / 'video.mp4'), project)
